@@ -106,7 +106,9 @@ def test_init_calibrated_absolute_calibration_settings(tmp_path: Path) -> None:
     assert "calibration:\n  - name: vector_rag" in settings
     assert "answer_base_path: input/vector_rag/data_local.json" in settings
     assert "answer_base_path: input/lazygraphrag/data_local.json" in settings
-    assert "appearances: 5" in settings
+    assert "appearances: 3" in settings
+    assert "k_factor: 24.0" in settings
+    assert "refinement_batches: 8" in settings
     assert "max_batch_size: 5" in settings
     assert "base_dir: .benchmark_qed_cache/absolute_calibrate" in settings
     assert "database_name: absolute_calibrate.sqlite3" in settings
@@ -116,6 +118,9 @@ def test_init_calibrated_absolute_calibration_settings(tmp_path: Path) -> None:
         yaml.safe_load(settings)
     )
     assert config.llm_config.concurrent_requests == 2
+    assert config.appearances == 3
+    assert config.k_factor == 24.0
+    assert config.refinement_batches == 8
     assert len(config.calibration) == 2
 
 

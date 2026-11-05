@@ -446,10 +446,11 @@ calibration:
 #     description: How completely does the answer address its question?
 
 ## Calibration Configuration
-appearances: 5 # Ranking-batch appearances per answer.
+appearances: 3 # Ranking-batch appearances per answer.
+refinement_batches: 8 # Closest adjacent Elo pairs to compare again; 0 disables.
 max_batch_size: 5 # Must be between 2 and 5.
 seed: 42 # Deterministic batch scheduling seed.
-k_factor: 32.0
+k_factor: 24.0
 initial_rating: 1500.0
 
 ## Cache Configuration

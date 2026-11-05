@@ -346,12 +346,21 @@ Follow these steps to build a frozen five-level scale:
     The command writes:
 
     - `output/calibration.json`: frozen items, Elo ratings, level assignments,
-      exemplars, and judgments.
-    - `output/calibration_summary.csv`: answer counts per level and criterion.
+      exemplars, judgments, and hash-bound provenance.
+    - `output/calibration_run.json`: persistent checkpoint for `--resume`.
+    - `output/calibration_summary.csv`: answer counts per level and criterion,
+      plus refinement-stability metrics.
     - `output/model_usage.json`: model usage metrics.
 
     Calibration fails instead of publishing a partial scale if any of Levels
-    1-5 is empty.
+    1-5 is empty. Resume the same interrupted or completed run with:
+
+    ```sh
+    uv run benchmark-qed autoe absolute-calibrate settings.yaml output --resume
+    ```
+
+    Changed inputs, settings, or prompts require a new output directory. Older
+    calibration artifacts must be regenerated to use the verified schema.
 
 <hr class="section-divider">
 

@@ -13,11 +13,12 @@ flowchart TD
         B["Choose what to judge<br/>Example: correctness"]
         C["AI ranks small groups of answers<br/>from strongest to weakest"]
         D["Combine the rankings using Elo<br/>Like a chess ranking"]
+        R["Compare closest adjacent Elo pairs again<br/>Update the ratings"]
         E["Assign answers to Levels 1-5<br/>1 = lower end, 5 = higher end"]
         F["Pick example answers<br/>to represent each level"]
         G["Save and freeze the ruler"]
 
-        A --> B --> C --> D --> E --> F --> G
+        A --> B --> C --> D --> R --> E --> F --> G
     end
 
     subgraph Scoring["2. SCORE - Use the ruler"]
@@ -41,8 +42,20 @@ We give the AI a fixed collection of answers. It compares them in small groups,
 with each answer appearing multiple times.
 
 Those rankings produce **Elo ratings**, like the ratings used to rank chess
-players. These help order the answers. We then assign the answers to five levels
-and select representative answers, called **exemplars**, from each level.
+players. These help order the answers. Before assigning levels, we refine the
+ranking by comparing adjacent answers with the smallest Elo gaps again.
+By default, this is one pass over up to eight pairs, selected from the initial
+ratings without additional anchor answers. The pair list stays fixed during
+the pass, and its judgments update Elo in deterministic order.
+
+Set `refinement_batches` to change the comparison limit, or to `0` to disable
+refinement. We then assign the refined answers to five levels and select
+representative answers, called **exemplars**, from each level.
+
+The defaults match the reference document-ranking pipeline: three initial
+appearances per answer, an Elo K-factor of 24, and up to eight refinement
+comparisons. Explicit settings override these defaults; existing configurations
+and frozen scales are not rewritten.
 
 **We build a separate ruler for each criterion**, such as correctness or
 completeness. A strong answer on one criterion is not automatically strong on
@@ -53,6 +66,25 @@ give those new answers Elo ratings.
 
 Calibration must populate all five levels. If it cannot, it fails rather than
 saving an incomplete ruler.
+
+The ranking and exemplar judges assess each answer against its own question,
+using only the stated criterion. They compare criterion performance rather
+than shared wording or topics, and do not reward length, presentation order,
+or system identity by themselves. Their explanations must identify relevant
+evidence rather than invent support for a decision.
+
+Judges receive opaque IDs rather than condition names or source/question IDs.
+The saved calibration retains the mapping for audit purposes.
+
+Each scale also records its pre-refinement ratings and order, Spearman
+correlation after refinement, and the fraction of pair orders that changed.
+These metrics measure stability, not whether refinement improved accuracy.
+
+Schema-version-2 calibration artifacts bind inputs, policy, prompt contents,
+and judge configuration to hashes and are verified by replay before scoring.
+Older scales are not rewritten; regenerate them to use this verified format.
+Scoring requires the same judge configuration and prompts used in calibration.
+Cache policy version 3 prevents reuse of judgments from earlier policies.
 
 ## 2. Scoring: Which example is this new answer closest to?
 
@@ -76,7 +108,14 @@ each level, not three different grading scales:
 
 These percentiles are **within each level**, not across the whole collection.
 If a level contains very few answers, the same example can appear in more than
-one pass. A one-pass mode is also supported and uses the middle examples.
+one pass. The passes still request separate judgments; they do not count a
+single cached judgment as multiple votes. A one-pass mode is also supported
+and uses the middle examples.
+
+CLI runs persist a hash-bound checkpoint after each successful judgment.
+Use `--resume` to recover an interrupted run or verify a completed one without
+new model calls. Changed inputs or configuration require a new run. These
+checkpoints remain useful even when judgment caching is disabled.
 
 ### Example: Combining the votes
 

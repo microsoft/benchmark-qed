@@ -102,7 +102,9 @@ class TestLoadConfigBasicFunctionality:
             "llm_config": {"auth_type": "azure_managed_identity"},
         })
 
-        assert calibration.appearances == 5
+        assert calibration.appearances == 3
+        assert calibration.k_factor == 24.0
+        assert calibration.refinement_batches == 8
         assert calibration.max_batch_size == 5
         assert calibration.cache_config.type == "sqlite"
         assert calibration.cache_config.database_name == "absolute_calibrate.sqlite3"

@@ -166,9 +166,14 @@ class CalibratedAbsoluteCalibrationConfig(BaseModel):
         description="Independent dimensions to calibrate.",
     )
     appearances: int = Field(
-        default=5,
+        default=3,
         ge=1,
         description="Number of ranking-batch appearances per answer.",
+    )
+    refinement_batches: int = Field(
+        default=8,
+        ge=0,
+        description="Maximum closest-adjacent-pair comparisons after initial ranking. Set to 0 to disable refinement.",
     )
     max_batch_size: int = Field(
         default=5,
@@ -177,7 +182,7 @@ class CalibratedAbsoluteCalibrationConfig(BaseModel):
         description="Maximum answers in one ranking batch.",
     )
     seed: int = Field(default=0, description="Deterministic scheduling seed.")
-    k_factor: float = Field(default=32.0, gt=0, description="Elo K-factor.")
+    k_factor: float = Field(default=24.0, gt=0, description="Elo K-factor.")
     initial_rating: float = Field(
         default=1500.0,
         description="Initial Elo rating for every calibration answer.",

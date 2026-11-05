@@ -34,6 +34,7 @@ from benchmark_qed.autoe.calibrated import (
     calibrate_answers,
     score_answers,
 )
+from benchmark_qed.autoe.calibrated.state import content_fingerprint, write_state
 from benchmark_qed.autoe.chunk_assertion import run_assertion_eval_chunk_mode
 from benchmark_qed.autoe.config import (
     AssertionConfig,
@@ -175,11 +176,16 @@ def _print_calibration_output_guide(output: Path) -> None:
     rich_print("\n[bold]Detailed calibration results[/bold]")
     rich_print(
         f"- [cyan]{output / 'calibration.json'}[/cyan]: Elo ratings, level "
-        "assignments, selected exemplars, batch rankings, and judge rationales."
+        "assignments, selected exemplars, batch rankings, judge rationales, "
+        "and hash-bound run provenance."
+    )
+    rich_print(
+        f"- [cyan]{output / 'calibration_run.json'}[/cyan]: persistent run "
+        "checkpoint; use [cyan]--resume[/cyan] after an interruption."
     )
     rich_print(
         f"- [cyan]{output / 'calibration_summary.csv'}[/cyan]: the level-count "
-        "summary shown above in CSV format."
+        "and refinement-stability summary shown above in CSV format."
     )
     rich_print(
         f"- [cyan]{output / 'model_usage.json'}[/cyan]: model request and token "
@@ -215,6 +221,9 @@ def absolute_calibrate(
     print_model_usage: Annotated[
         bool, typer.Option(help="Whether to print model usage after calibration.")
     ] = False,
+    resume: Annotated[
+        bool, typer.Option(help="Resume the same validated calibration run.")
+    ] = False,
     account_url: AccountUrlOption = None,
     connection_string: ConnectionStringOption = None,
 ) -> None:
@@ -242,6 +251,7 @@ def absolute_calibrate(
         )
 
     llm_client = ModelFactory.create_chat_model(config.llm_config)
+    output_storage = _build_output_storage(config.output_storage, output)
     calibration = asyncio.run(
         calibrate_answers(
             llm=llm_client,
@@ -250,19 +260,25 @@ def absolute_calibrate(
             criteria=config.criteria,
             max_batch_size=config.max_batch_size,
             appearances=config.appearances,
+            refinement_batches=config.refinement_batches,
             seed=config.seed,
             k_factor=config.k_factor,
             initial_rating=config.initial_rating,
             cache_config=config.cache_config,
+            state_storage=output_storage,
+            resume=resume,
         )
     )
-    output_storage = _build_output_storage(config.output_storage, output)
-    asyncio.run(_write_json(output_storage, "calibration.json", calibration))
+    asyncio.run(write_state(output_storage, "calibration.json", calibration))
 
     summary = pd.DataFrame([
         {
             "criteria": criterion,
             "answers": len(scale["levels"]),
+            "refinement_spearman": scale["stability"]["spearman"],
+            "refinement_changed_order_fraction": scale["stability"][
+                "changed_order_fraction"
+            ],
             **{
                 f"level_{level}": sum(
                     assigned == level for assigned in scale["levels"].values()
@@ -307,6 +323,10 @@ def absolute_score(
     ] = "answer",
     print_model_usage: Annotated[
         bool, typer.Option(help="Whether to print model usage after scoring.")
+    ] = False,
+    resume: Annotated[
+        bool,
+        typer.Option(help="Resume validated scoring runs in this output directory."),
     ] = False,
     account_url: AccountUrlOption = None,
     connection_string: ConnectionStringOption = None,
@@ -361,6 +381,8 @@ def absolute_score(
                 task_id = _progress_tasks[criterion_name]
                 _progress.update(task_id, advance=1, refresh=True)
 
+            state_key = f"scoring_run-{content_fingerprint(condition.name)}.json"
+            resume_condition = resume and asyncio.run(output_storage.has(state_key))
             results = asyncio.run(
                 score_answers(
                     llm=llm_client,
@@ -370,6 +392,9 @@ def absolute_score(
                     passes=config.passes,
                     cache_config=config.cache_config,
                     complete_callback=on_complete,
+                    state_storage=output_storage,
+                    state_key=state_key,
+                    resume=resume_condition,
                 )
             )
         result_frame = pd.DataFrame(results)

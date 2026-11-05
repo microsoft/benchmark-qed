@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from benchmark_qed.autoe.prompts import calibrated as calibrated_prompts
 from benchmark_qed.cache import (
     CachePublishResult,
     CacheStore,
@@ -36,7 +38,18 @@ def build_cache_metadata(
         "init_args": redact_sensitive_values(init_args or {}),
         "call_args": redact_sensitive_values(call_args or {}),
         "custom_providers": redact_sensitive_values(custom_providers or []),
-        "policy_version": 1,
+        "policy_version": 3,
+        "prompts_sha256": stable_fingerprint({
+            name: (Path(calibrated_prompts.__file__).parent / name).read_text(
+                encoding="utf-8"
+            )
+            for name in (
+                "ranking_system_prompt.txt",
+                "ranking_user_prompt.txt",
+                "exemplar_system_prompt.txt",
+                "exemplar_user_prompt.txt",
+            )
+        }),
     }
 
 

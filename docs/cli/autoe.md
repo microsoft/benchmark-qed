@@ -56,7 +56,13 @@ the command's working directory, or a key relative to `input_storage`.
 
 Calibration ranks overlapping batches and replays the judgments in a
 deterministic order. Every criterion gets an independent Elo population and
-Levels 1-5. Calibration fails rather than publishing a partial scale when any
+one refinement pass before assigning Levels 1-5. The pass re-compares up to
+`refinement_batches` adjacent pairs with the smallest initial Elo gaps, without
+anchors (default: `8`; `0` disables refinement). Pairs are selected once, with
+deterministic tie-breaking, and Elo updates follow the selected order regardless
+of request completion order.
+
+Calibration fails rather than publishing a partial scale when any
 level is empty. Completed batch rankings are cached in
 `.benchmark_qed_cache/absolute_calibrate/absolute_calibrate.sqlite3`.
 
@@ -75,10 +81,11 @@ criteria:
   - name: completeness
     description: How completely does the answer address its question?
 
-appearances: 5
+appearances: 3
+refinement_batches: 8
 max_batch_size: 5
 seed: 42
-k_factor: 32
+k_factor: 24
 
 llm_config:
   auth_type: api_key
@@ -88,9 +95,55 @@ llm_config:
   concurrent_requests: 2
 ```
 
-The command writes `calibration.json`, `calibration_summary.csv`, and
-`model_usage.json`. Keep `calibration.json` immutable when comparing benchmark
-runs.
+The command writes `calibration.json`, `calibration_run.json`,
+`calibration_summary.csv`, and `model_usage.json`. Keep `calibration.json`
+immutable when comparing benchmark runs.
+
+`calibration.json` records the refinement budget in `policy` and labels each
+judgment with its `initial` or `refinement` phase. Refinement uses separate cache
+entries from initial rankings, so it requests a fresh judgment even if the same
+pair appeared in an initial batch. Repeated initial batches also have distinct
+judgment identities. Each scale records the initial ratings and order in
+`initial_baseline`, plus refinement `stability` metrics: Spearman correlation
+and the fraction of pair orders that changed. Both metrics are included in
+`calibration_summary.csv`.
+
+Calibration artifacts use schema version 2. They bind the ordered inputs,
+criteria, scheduling/Elo policy, prompt contents, and credential-safe judge
+identity to content hashes. Scoring validates these hashes, replays the
+calibration judgments, and requires the same judge configuration. Model,
+provider, sampling parameters, and prompt changes require a new calibration;
+changing request concurrency alone does not. Older or modified calibration
+artifacts are rejected with instructions to regenerate them.
+
+The judge sees opaque aliases, question text, and answer text, not condition
+names or source/question IDs. Calibration judgments retain the alias-to-source
+mapping for auditing. Source identity that is itself present inside an answer
+is not removed.
+
+### Resume and completed runs
+
+The CLI persists every successful judgment before proceeding, even when the
+judgment cache is disabled. Local checkpoint and calibration-artifact writes
+use atomic replacement; configured storage backends replace individual objects.
+Use one process per output directory.
+
+```sh
+benchmark-qed autoe absolute-calibrate settings.yaml output --resume
+```
+
+`--resume` validates the exact manifest and replays completed judgments in
+canonical order. Changed inputs, criteria, policy, prompts, or judge
+configuration are rejected. A completed run is sealed: resuming it verifies
+the recorded result without new LLM calls. Starting without `--resume` in a
+directory that already contains a run checkpoint fails; choose a new output
+directory for another run.
+
+Python callers can pass a GraphRAG `state_storage` to `calibrate_answers` or
+`score_answers`, optionally override `state_key`, and set `resume=True`.
+Without `state_storage`, the API still returns a verified calibration artifact
+but does not persist run checkpoints. The CLI supplies the configured local or
+remote output storage automatically.
 
 The generated scoring `settings.yaml` follows this schema:
 
@@ -114,8 +167,23 @@ llm_config:
 Completed target/criterion/exemplar-pass judgments are cached in
 `.benchmark_qed_cache/absolute_score/absolute_score.sqlite3`. Cache identities
 include the full inputs, criteria, exemplars, policy version, and
-credential-safe model configuration. Set `cache_config.type: none` with
-`storage: null` to force fresh judgments.
+credential-safe model configuration. Each percentile pass has its own identity,
+even when small levels cause p50/p75/p25 to select identical exemplars.
+Agreement therefore reflects separate judgments, not copies of one cache hit.
+
+Scoring writes a hash-bound `scoring_run-<condition-hash>.json` checkpoint per
+condition, including the calibration artifact hash, target inputs, judge
+identity, pass records, and final results:
+
+```sh
+benchmark-qed autoe absolute-score settings.yaml output --resume
+```
+
+Existing conditions resume only if their manifests match; conditions not yet
+started begin normally. Successful concurrent judgments are retained if another
+judgment fails. Set `cache_config.type: none` with `storage: null` and use a new
+output directory for fresh judgments; `--resume` deliberately reuses checkpoint
+results independently of cache settings.
 
 Input JSON files must contain `question_id`, `question_text`, and `answer`.
 Use `--question-id-key`, `--question-text-key`, and `--answer-text-key` to map

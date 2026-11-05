@@ -347,16 +347,27 @@ The calibration and scoring stages use separate cache locations by default:
 Calibration caches completed, validated rankings of answer batches. Scoring
 caches completed, validated judgments for a target answer, criterion, and set of
 level exemplars. Interrupted runs can reuse those completed judgments.
+Initial calibration rankings and refinement comparisons use separate cache
+identities, even when their answer batches are identical. Refinement therefore
+gets a fresh judgment rather than replaying the initial comparison; subsequent
+runs can reuse the cached refinement judgment.
 
-Identity includes the judgment inputs, criterion, credential-safe model/provider
-configuration, and policy version. Scoring identity includes the selected
-exemplars. Passes using identical targets, criteria, and exemplars can share a
-judgment; the percentile label alone does not make it a new judgment.
+Identity includes the full run fingerprint, judgment inputs, criterion,
+credential-safe model/provider configuration, policy version, and prompt
+contents. Ranking identities include the phase and scheduled batch index;
+scoring identities include the percentile pass. Identical repeated batches
+and identical exemplar sets therefore still receive separate judgments.
+Repeating the exact same run can reuse each corresponding cached judgment.
 
-The current calibrated cache identity does not fingerprint the prompt template
-contents. If you edit the calibrated prompt templates, select a new cache
-location or disable caching to avoid reusing judgments produced by the old
-templates.
+The current policy version is 3. Older entries remain on disk but are not
+reused. Editing any ranking or exemplar prompt changes its fingerprint,
+invalidating cache reuse and checkpoint compatibility automatically.
+
+The CLI also writes validated run checkpoints to the output directory. These
+are separate from judgment caches and retain successful results even with
+`type: none`. `--resume` requires matching inputs, policy, prompts, and judge
+configuration and can verify a completed run without further LLM calls.
+To obtain fresh judgments, disable caching and use a new output directory.
 
 For example, a scoring cache can be configured as:
 
@@ -376,8 +387,8 @@ benchmark-qed cache inspect \
   .benchmark_qed_cache/absolute_score/absolute_score.sqlite3
 ```
 
-Use `type: none` with `storage: null` for fresh judgments. This does not modify
-the frozen calibration state. See
+Use `type: none` with `storage: null` to bypass judgment caches. This does not
+modify the frozen calibration state or discard run checkpoints. See
 [Calibrated Absolute Scoring](autoe.md#calibrated-absolute-scoring) for both stages.
 
 ## Output files versus cached judgments
