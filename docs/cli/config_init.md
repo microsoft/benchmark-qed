@@ -35,6 +35,7 @@ an input directory, and workflow-specific prompt files where applicable.
 | `autoe_absolute_score` | Score new answers against a frozen calibration scale |
 | `autoe_reference` | Score generated answers against reference answers |
 | `autoe_assertion` | Check answer-level assertions |
+| `autoe_negative_assertion` | Check positive and negative answer-level assertions |
 | `autoe_chunk_assertion` | Check retrieved chunks against assertions |
 
 Hierarchical assertion, multi-RAG assertion, and retrieval-metrics configurations
@@ -110,6 +111,9 @@ benchmark-qed config init autoe_absolute_score ./absolute_project/absolute_scori
 
 # Generate retrieved-chunk assertion settings and prompt files
 benchmark-qed config init autoe_chunk_assertion ./chunk_assertion_project
+
+# Generate AutoE negative assertion config
+benchmark-qed config init autoe_negative_assertion ./negative_assertion_project
 ```
 
 The absolute-scoring scaffold points to
@@ -118,6 +122,9 @@ the scoring project directory, or set `calibration_path` explicitly. With
 `--storage-type blob`, the scaffold instead uses `output/calibration.json`
 relative to the configured `input_storage`; set it to the actual calibration
 artifact's storage key when the two stages use different prefixes.
+
+For sample inputs and scoring commands, see
+[Scoring RAG answers against negative assertions](../developing.md#scoring-rag-answers-against-negative-assertions).
 
 #### Generated Files
 
@@ -159,7 +166,7 @@ The CLI streams `settings.yaml` and **every sibling file under the same prefix**
 Commands that accept a config path also accept `--account-url` and
 `--connection-string`: `autoq`, `autoq generate-assertions`, and the AutoE
 commands `pairwise-scores`, `differential-pairwise-scores`, `absolute-calibrate`,
-`absolute-score`, `reference-scores`, `assertion-scores`,
+`absolute-score`, `reference-scores`, `assertion-scores`, `negative-assertion-scores`,
 `hierarchical-assertion-scores`, `chunk-assertion-scores`,
 `assertion-significance`, `hierarchical-assertion-significance`,
 `generate-retrieval-reference`, and `retrieval-scores`.
