@@ -109,8 +109,8 @@ class CalibratedRunState:
             return
         if not resume:
             msg = (
-                f"Run checkpoint already exists: {self.key}; use --resume "
-                "for the same run or choose a new output directory."
+                f"Run checkpoint already exists: {self.key}; use resume=True "
+                "for the same run or choose a new state_key or state_storage."
             )
             raise FileExistsError(msg)
         stored = json.loads(existing)

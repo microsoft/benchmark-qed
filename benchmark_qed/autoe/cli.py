@@ -17,7 +17,15 @@ from graphrag_storage.file_storage import FileStorage
 from graphrag_storage.storage_config import StorageConfig
 from graphrag_storage.storage_factory import create_storage
 from rich import print as rich_print
-from rich.progress import Progress, TaskID
+from rich.progress import (
+    BarColumn,
+    MofNCompleteColumn,
+    Progress,
+    SpinnerColumn,
+    TaskID,
+    TextColumn,
+    TimeElapsedColumn,
+)
 from tqdm import tqdm
 
 from benchmark_qed.autoe.assertion import (
@@ -34,7 +42,7 @@ from benchmark_qed.autoe.calibrated import (
     calibrate_answers,
     score_answers,
 )
-from benchmark_qed.autoe.calibrated.state import content_fingerprint, write_state
+from benchmark_qed.autoe.calibrated.state import validate_artifact, write_state
 from benchmark_qed.autoe.chunk_assertion import run_assertion_eval_chunk_mode
 from benchmark_qed.autoe.config import (
     AssertionConfig,
@@ -181,10 +189,6 @@ def _print_calibration_output_guide(output: Path) -> None:
         "and hash-bound run provenance."
     )
     rich_print(
-        f"- [cyan]{output / 'calibration_run.json'}[/cyan]: persistent run "
-        "checkpoint; use [cyan]--resume[/cyan] after an interruption."
-    )
-    rich_print(
         f"- [cyan]{output / 'calibration_summary.csv'}[/cyan]: the level-count "
         "and refinement-stability summary shown above in CSV format."
     )
@@ -222,9 +226,6 @@ def absolute_calibrate(
     print_model_usage: Annotated[
         bool, typer.Option(help="Whether to print model usage after calibration.")
     ] = False,
-    resume: Annotated[
-        bool, typer.Option(help="Resume the same validated calibration run.")
-    ] = False,
     account_url: AccountUrlOption = None,
     connection_string: ConnectionStringOption = None,
 ) -> None:
@@ -235,42 +236,93 @@ def absolute_calibrate(
         connection_string=connection_string,
     )
     config = load_config(CalibratedAbsoluteCalibrationConfig, config_path)
-    items = []
-    for condition in config.calibration:
-        storage, key = _build_condition_storage(
-            config.input_storage, condition.answer_base_path, is_dir=False
-        )
-        frame = asyncio.run(_read_json_df(storage, key))
-        items.extend(
-            answer_items_from_frame(
-                frame,
-                condition=condition.name,
-                question_id_key=question_id_key,
-                question_text_key=question_text_key,
-                answer_text_key=answer_text_key,
-            )
-        )
-
+    rich_print("Preparing absolute calibration...")
     llm_client = ModelFactory.create_chat_model(config.llm_config)
     output_storage = _build_output_storage(config.output_storage, output)
-    calibration = asyncio.run(
-        calibrate_answers(
-            llm=llm_client,
-            llm_config=config.llm_config,
-            items=items,
-            criteria=config.criteria,
-            max_batch_size=config.max_batch_size,
-            appearances=config.appearances,
-            refinement_batches=config.refinement_batches,
-            seed=config.seed,
-            k_factor=config.k_factor,
-            initial_rating=config.initial_rating,
-            cache_config=config.cache_config,
-            state_storage=output_storage,
-            resume=resume,
+    if asyncio.run(output_storage.has("calibration.json")):
+        rich_print(
+            "Calibration already exists. Skipping generation.\n"
+            f"[bold yellow]To generate a new calibration, delete calibration.json "
+            f"from {output}.[/bold yellow]"
         )
-    )
-    asyncio.run(write_state(output_storage, "calibration.json", calibration))
+        calibration = asyncio.run(_read_json(output_storage, "calibration.json"))
+        validate_artifact(calibration)
+    else:
+        items = []
+        for condition in config.calibration:
+            rich_print(f"Loading calibration answers for {condition.name}...")
+            storage, key = _build_condition_storage(
+                config.input_storage, condition.answer_base_path, is_dir=False
+            )
+            frame = asyncio.run(_read_json_df(storage, key))
+            items.extend(
+                answer_items_from_frame(
+                    frame,
+                    condition=condition.name,
+                    question_id_key=question_id_key,
+                    question_text_key=question_text_key,
+                    answer_text_key=answer_text_key,
+                )
+            )
+            rich_print(f"Loaded {len(frame)} answers for {condition.name}.")
+        rich_print(
+            f"Calibrating {len(items)} answers across {len(config.criteria)} criteria, "
+            f"up to {config.llm_config.concurrent_requests} concurrent requests."
+        )
+        rich_print(
+            "Completed counts include reused judgments. Model requests may take time."
+        )
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("{task.description}", markup=False),
+            BarColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+        ) as progress:
+            progress_tasks: dict[tuple[str, str], TaskID] = {}
+
+            def on_progress(
+                criterion: str, phase: str, completed: int, total: int
+            ) -> None:
+                if total == 0:
+                    progress.console.print(
+                        f"Skipping {criterion} {phase}: no ranking batches."
+                    )
+                    return
+                if completed == 0:
+                    progress.console.print(
+                        f"Starting {criterion} {phase}: {total} ranking batches."
+                    )
+                    progress_tasks[criterion, phase] = progress.add_task(
+                        f"{criterion} ({phase})", total=total
+                    )
+                progress.update(
+                    progress_tasks[criterion, phase], completed=completed, refresh=True
+                )
+                if completed == total:
+                    progress.console.print(
+                        f"Completed {criterion} {phase}: "
+                        f"{completed}/{total} ranking batches."
+                    )
+
+            calibration = asyncio.run(
+                calibrate_answers(
+                    llm=llm_client,
+                    llm_config=config.llm_config,
+                    items=items,
+                    criteria=config.criteria,
+                    max_batch_size=config.max_batch_size,
+                    appearances=config.appearances,
+                    refinement_batches=config.refinement_batches,
+                    seed=config.seed,
+                    k_factor=config.k_factor,
+                    initial_rating=config.initial_rating,
+                    cache_config=config.cache_config,
+                    progress_callback=on_progress,
+                )
+            )
+        rich_print("Calibration complete. Writing calibration.json...")
+        asyncio.run(write_state(output_storage, "calibration.json", calibration))
 
     summary = pd.DataFrame([
         {
@@ -325,10 +377,6 @@ def absolute_score(
     print_model_usage: Annotated[
         bool, typer.Option(help="Whether to print model usage after scoring.")
     ] = False,
-    resume: Annotated[
-        bool,
-        typer.Option(help="Resume validated scoring runs in this output directory."),
-    ] = False,
     account_url: AccountUrlOption = None,
     connection_string: ConnectionStringOption = None,
 ) -> None:
@@ -347,6 +395,15 @@ def absolute_score(
     output_storage = _build_output_storage(config.output_storage, output)
     all_results = []
     for condition in config.generated:
+        output_key = f"calibrated_absolute_scores-{condition.name}.csv"
+        if asyncio.run(output_storage.has(output_key)):
+            rich_print(
+                f"{condition.name} already exists. Skipping generation.\n"
+                f"[bold yellow]To generate new scores, delete {output_key} "
+                f"from {output}.[/bold yellow]"
+            )
+            all_results.append(asyncio.run(_read_csv_df(output_storage, output_key)))
+            continue
         storage, key = _build_condition_storage(
             config.input_storage, condition.answer_base_path, is_dir=False
         )
@@ -382,8 +439,6 @@ def absolute_score(
                 task_id = _progress_tasks[criterion_name]
                 _progress.update(task_id, advance=1, refresh=True)
 
-            state_key = f"scoring_run-{content_fingerprint(condition.name)}.json"
-            resume_condition = resume and asyncio.run(output_storage.has(state_key))
             results = asyncio.run(
                 score_answers(
                     llm=llm_client,
@@ -393,16 +448,13 @@ def absolute_score(
                     passes=config.passes,
                     cache_config=config.cache_config,
                     complete_callback=on_complete,
-                    state_storage=output_storage,
-                    state_key=state_key,
-                    resume=resume_condition,
                 )
             )
         result_frame = pd.DataFrame(results)
         asyncio.run(
             _write_csv_df(
                 output_storage,
-                f"calibrated_absolute_scores-{condition.name}.csv",
+                output_key,
                 result_frame,
             )
         )

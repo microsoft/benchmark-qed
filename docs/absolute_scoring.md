@@ -112,10 +112,11 @@ one pass. The passes still request separate judgments; they do not count a
 single cached judgment as multiple votes. A one-pass mode is also supported
 and uses the middle examples.
 
-CLI runs persist a hash-bound checkpoint after each successful judgment.
-Use `--resume` to recover an interrupted run or verify a completed one without
-new model calls. Changed inputs or configuration require a new run. These
-checkpoints remain useful even when judgment caching is disabled.
+CLI runs automatically reuse completed calibration/score outputs and recover
+interrupted work through the configured judgment cache; no resume flag is needed.
+Existing outputs take precedence over changed inputs or configuration. Remove
+the relevant output to apply changes, and also disable or clear the cache for
+fresh judgments. Strict hash-bound checkpoints remain an opt-in Python API feature.
 
 ### Example: Combining the votes
 
@@ -170,6 +171,38 @@ validating whether the scale measures the quality you care about.
   and `absolute-score` commands.
 - Use the [calibrated absolute baseline notebook](notebooks/calibrated_absolute_baseline.ipynb)
   to compare this method with direct one-shot grading.
+- Use the [retrieval-budget proxy notebook](notebooks/calibrated_budget_proxy_experiment.ipynb)
+  to compare **BQED absolute (1-10), pairwise, assertion, and CDR (1-5)**.
+  Choose `QUESTION_SET = "data_global"` or `"data_local"`; all four paid-run
+  flags default to false. `RUN_ABSOLUTE` scores only the ten-level QED ruler,
+  using 1,200 classifications for 50 paired questions and four criteria.
+  Its ten populated levels and within-level p50/p75/p25 exemplars are derived
+  from the validated saved QED Elo ratings without calibration calls, not by
+  doubling old five-level scores. Tied ratings stay tied. The ten-anchor
+  protocol begins at Level 5, followed by Level 6; the normal five-level CLI
+  implementation remains unchanged.
+  `RUN_DOCUMENT_RANKING` uses a separately installed local
+  `calibrated-document-ranking` checkout and retains its five-level calibration.
+  `RUN_PAIRWISE` and `RUN_ASSERTION` retain the existing evaluator settings.
+  Successful calls are cached/checkpointed for resume. Earlier pairwise,
+  assertion, and CDR CSVs and caches are reused from
+  `output/budget_proxy_experiment/<question_set>`.
+  New absolute-10 results, its sealed calibration/checkpoints, and comparison
+  reports live under `output/budget_proxy_absolute10_comparison/<question_set>`.
+  Old absolute-five scores are never loaded as absolute-ten results.
+  The notebook reports overall and individual-criterion wins/ties/losses,
+  explicitly highlights relevance, requires all four criteria for overall
+  calibrated/pairwise margins, and includes matched common-cohort summaries,
+  Holm-adjusted sign tests, direction agreement, and exact paired method
+  contrasts. Assertion has only overall results. Do not compare raw margin
+  magnitudes across methods, or infer accuracy/superiority from fewer ties or
+  separate p-values.
+  Controlled-arm, repeatability, and scale-comparison workflows were removed
+  from the simplified notebook; their existing files under
+  `output/budget_proxy_parity` and `output/budget_proxy_scale_resolution`
+  are preserved. Avoid concurrent executions writing the same evaluator's
+  checkpoints. Changing inputs, model settings, or implementation requires a
+  different checkpoint namespace rather than overwriting prior judgments.
 - Read [Direct Absolute Baseline](evaluation/direct_absolute.md) to understand
   how direct grading differs from the frozen example-based scale.
 - See [Evaluation Caches](cli/cache.md) for reusing completed judgments across

@@ -12,6 +12,7 @@ from typing import Any
 import pandas as pd
 import pytest
 import yaml
+from graphrag_cache import CacheConfig, CacheType
 from graphrag_storage import Storage
 from graphrag_storage.file_storage import FileStorage
 from graphrag_storage.memory_storage import MemoryStorage
@@ -27,7 +28,7 @@ from benchmark_qed.autoe.calibrated.state import (
     seal_artifact,
     write_state,
 )
-from benchmark_qed.cache import create_default_cache_config
+from benchmark_qed.cache import CachePublishResult, create_default_cache_config
 from benchmark_qed.config.llm_config import LLMConfig
 from benchmark_qed.config.model.score import Criteria
 
@@ -101,6 +102,122 @@ async def _calibrate(
         items=items,
         criteria=[Criteria(name="quality", description="Answer quality.")],
         **kwargs,
+    )
+
+
+@pytest.mark.parametrize("operation", ["ranking", "scoring"])
+@pytest.mark.parametrize("canonical_exists", [False, True])
+async def test_judgments_survive_lost_cache_publication_leases(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    config: LLMConfig,
+    items: list[scoring.AnswerItem],
+    evaluation_cache_config: CacheConfig,
+    operation: str,
+    canonical_exists: bool,
+) -> None:
+    judgment_cache = cache.CalibratedAbsoluteCache(evaluation_cache_config)
+    metadata = cache.build_cache_metadata(
+        model=config.model,
+        llm_provider=str(config.llm_provider),
+        init_args=config.init_args,
+        call_args=config.call_args,
+        custom_providers=[],
+    )
+    criterion = Criteria(name="quality", description="Answer quality.")
+    response = await _rank(None, None, items) if operation == "ranking" else _score()
+    canonical = response.model_copy(update={"rationale": "Canonical judgment."})
+    calls = 0
+
+    async def compute(
+        *args: object,
+    ) -> scoring.BatchRankingResponse | scoring.AbsoluteScoreResponse:
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0)
+        return response
+
+    monkeypatch.setattr(
+        scoring,
+        "_rank_batch_impl" if operation == "ranking" else "_score_one_pass_impl",
+        compute,
+    )
+    publish = judgment_cache.publish
+    publications: list[CachePublishResult] = []
+
+    async def lose_lease(
+        cache_key: str,
+        value: dict[str, Any],
+        metadata: dict[str, Any],
+        *,
+        owner_id: str,
+        logical_key: str,
+    ) -> CachePublishResult:
+        if not publications:
+            judgment_cache.release(cache_key, owner_id)
+            if canonical_exists:
+                assert await judgment_cache.claim(cache_key, "other-owner")
+                accepted = await publish(
+                    cache_key,
+                    canonical.model_dump(),
+                    metadata,
+                    owner_id="other-owner",
+                    logical_key=logical_key,
+                )
+                assert accepted.accepted
+            else:
+                assert judgment_cache._store.try_acquire(
+                    cache_key, owner_id, ttl_seconds=1, now=0
+                )
+        result = await publish(
+            cache_key, value, metadata, owner_id=owner_id, logical_key=logical_key
+        )
+        publications.append(result)
+        return result
+
+    monkeypatch.setattr(judgment_cache, "publish", lose_lease)
+
+    async def evaluate() -> (
+        scoring.BatchRankingResponse | scoring.AbsoluteScoreResponse
+    ):
+        if operation == "ranking":
+            return await scoring._rank_batch(
+                object(),  # type: ignore[arg-type]
+                config,
+                items,
+                criterion,
+                judgment_cache,
+                metadata,
+            )
+        return await scoring._score_one_pass(
+            object(),  # type: ignore[arg-type]
+            config,
+            items[0],
+            dict(zip(range(1, 6), items, strict=True)),
+            criterion,
+            judgment_cache,
+            metadata,
+        )
+
+    expected = (
+        canonical
+        if canonical_exists and evaluation_cache_config.type != CacheType.Noop
+        else response
+    )
+    assert await evaluate() == expected
+    assert not publications[0].accepted
+    assert calls == 1
+    if publications[0].value is None:
+        assert "cache lease" in caplog.text
+        assert "not cached" in caplog.text
+    for _ in range(2):
+        assert await evaluate() == expected
+    assert calls == (
+        3
+        if evaluation_cache_config.type == CacheType.Noop
+        else 1
+        if canonical_exists
+        else 2
     )
 
 
@@ -197,6 +314,56 @@ def test_stability_rejects_invalid_populations(
         scoring.ranking_stability(before, after)
 
 
+@pytest.mark.parametrize("refinement_batches", [0, 8])
+async def test_calibration_reports_progress_for_fresh_cached_and_checkpointed_batches(
+    monkeypatch: pytest.MonkeyPatch,
+    config: LLMConfig,
+    items: list[scoring.AnswerItem],
+    storage: Storage,
+    tmp_path: Path,
+    refinement_batches: int,
+) -> None:
+    calls = 0
+    events: list[tuple[str, str, int, int]] = []
+
+    async def rank(*args: object) -> scoring.BatchRankingResponse:
+        nonlocal calls
+        calls += 1
+        return await _rank(*args)
+
+    def report(criterion: str, phase: str, completed: int, total: int) -> None:
+        events.append((criterion, phase, completed, total))
+
+    monkeypatch.setattr(scoring, "_rank_batch_impl", rank)
+    cache_config = create_default_cache_config(
+        tmp_path / "cache", database_name="calibration.sqlite3"
+    )
+    expected = [
+        (criterion, phase, completed, total)
+        for criterion in ("quality", "completeness")
+        for phase, total in (("initial", 3), ("refinement", min(refinement_batches, 4)))
+        for completed in range(total + 1)
+    ]
+    for checkpoint, resume in ((storage, False), (None, False), (storage, True)):
+        events.clear()
+        await scoring.calibrate_answers(
+            llm=object(),  # type: ignore[arg-type]
+            llm_config=config.model_copy(update={"concurrent_requests": 3}),
+            items=items,
+            criteria=[
+                Criteria(name="quality", description="Answer quality."),
+                Criteria(name="completeness", description="Answer completeness."),
+            ],
+            refinement_batches=refinement_batches,
+            cache_config=cache_config,
+            state_storage=checkpoint,
+            resume=resume,
+            progress_callback=report,
+        )
+        assert events == expected
+        assert calls == 2 * (3 + min(refinement_batches, 4))
+
+
 async def test_calibration_resume_replays_and_seals_without_cache(
     monkeypatch: pytest.MonkeyPatch,
     config: LLMConfig,
@@ -204,6 +371,10 @@ async def test_calibration_resume_replays_and_seals_without_cache(
     storage: Storage,
 ) -> None:
     calls = 0
+    events: list[tuple[str, str, int, int]] = []
+
+    def report(criterion: str, phase: str, completed: int, total: int) -> None:
+        events.append((criterion, phase, completed, total))
 
     async def rank(*args: object) -> scoring.BatchRankingResponse:
         nonlocal calls
@@ -215,7 +386,8 @@ async def test_calibration_resume_replays_and_seals_without_cache(
 
     monkeypatch.setattr(scoring, "_rank_batch_impl", rank)
     with pytest.raises(ConnectionError, match="interrupted provider"):
-        await _calibrate(config, items, state_storage=storage)
+        await _calibrate(config, items, state_storage=storage, progress_callback=report)
+    assert events == [("quality", "initial", completed, 3) for completed in range(3)]
     checkpoint = json.loads(await storage.get("calibration_run.json"))
     assert not checkpoint["complete"]
     assert len(checkpoint["records"]) == 2
@@ -464,19 +636,30 @@ async def test_concurrent_scoring_successes_survive_a_failed_pass(
     assert result[0]["votes"] == [3, 3, 3]
 
 
-def test_cli_persists_and_resumes_calibration_and_scoring(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+@pytest.mark.parametrize("cache_type", ["sqlite", "json"])
+def test_cli_automatically_reuses_calibration_and_scoring_outputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cache_type: str
 ) -> None:
     rank_calls = 0
     score_calls = 0
+    interrupt_ranking = True
+    interrupt_scoring = True
 
     async def rank(*args: object) -> scoring.BatchRankingResponse:
-        nonlocal rank_calls
+        nonlocal rank_calls, interrupt_ranking
+        if rank_calls == 2 and interrupt_ranking:
+            interrupt_ranking = False
+            msg = "interrupted calibration"
+            raise ConnectionError(msg)
         rank_calls += 1
         return await _rank(*args)
 
     async def score(*args: object) -> scoring.AbsoluteScoreResponse:
-        nonlocal score_calls
+        nonlocal score_calls, interrupt_scoring
+        if score_calls == 2 and interrupt_scoring:
+            interrupt_scoring = False
+            msg = "interrupted scoring"
+            raise ConnectionError(msg)
         await asyncio.sleep(0)
         score_calls += 1
         return _score()
@@ -502,46 +685,134 @@ def test_cli_persists_and_resumes_calibration_and_scoring(
         yaml.safe_dump({
             "calibration": [{"name": "reference", "answer_base_path": str(inputs)}],
             "criteria": [{"name": "quality", "description": "Answer quality."}],
-            "llm_config": {"auth_type": "azure_managed_identity"},
+            "llm_config": {
+                "auth_type": "azure_managed_identity",
+                "concurrent_requests": 1,
+            },
+            "cache_config": {
+                "type": cache_type,
+                "storage": {"type": "file", "base_dir": str(tmp_path / "cache")},
+                "database_name": "calibration.sqlite3",
+            },
         }),
         encoding="utf-8",
     )
     runner = CliRunner()
     output = tmp_path / "calibration"
+    output.mkdir()
+    (output / "calibration_run.json").write_text("legacy checkpoint")
     arguments = ["absolute-calibrate", str(calibration_settings), str(output)]
+    result = runner.invoke(cli.app, arguments)
+    assert isinstance(result.exception, ConnectionError)
+    assert rank_calls == 2
+    assert "Loading calibration answers for reference" in result.output
+    assert "Loaded 5 answers for reference" in result.output
+    assert "Calibrating 5 answers across 1 criteria" in result.output
+    assert "Starting quality initial: 3 ranking batches" in result.output
+    assert not (output / "calibration.json").exists()
     result = runner.invoke(cli.app, arguments)
     assert result.exit_code == 0, result.output
     assert rank_calls == 7
-    assert (output / "calibration_run.json").exists()
+    assert "Starting quality refinement: 4 ranking batches" in result.output
+    assert "Completed quality initial: 3/3 ranking batches" in result.output
+    assert "Completed quality refinement: 4/4 ranking batches" in result.output
+    assert "Calibration complete. Writing" in result.output
+    assert (output / "calibration_run.json").read_text() == "legacy checkpoint"
     summary = pd.read_csv(output / "calibration_summary.csv")
     assert {"refinement_spearman", "refinement_changed_order_fraction"} <= set(
         summary.columns
     )
-    result = runner.invoke(cli.app, [*arguments, "--resume"])
+    result = runner.invoke(cli.app, arguments)
     assert result.exit_code == 0, result.output
     assert rank_calls == 7
+    assert "Skipping generation" in result.output
+    (output / "calibration.json").unlink()
     result = runner.invoke(cli.app, arguments)
-    assert isinstance(result.exception, FileExistsError)
+    assert result.exit_code == 0, result.output
+    assert rank_calls == 7
+    calibration_config = yaml.safe_load(calibration_settings.read_text())
+    calibration_config["seed"] = 42
+    calibration_config["cache_config"] = {"type": "none", "storage": None}
+    calibration_settings.write_text(yaml.safe_dump(calibration_config))
+    result = runner.invoke(cli.app, arguments)
+    assert result.exit_code == 0, result.output
+    assert rank_calls == 7
+    (output / "calibration.json").unlink()
+    result = runner.invoke(cli.app, arguments)
+    assert result.exit_code == 0, result.output
+    assert rank_calls == 14
+    result = runner.invoke(cli.app, [*arguments, "--resume"])
+    assert result.exit_code == 2, result.output
+    assert rank_calls == 14
+    assert "No such option" in result.output
+
+    calibration_config["refinement_batches"] = 0
+    calibration_settings.write_text(yaml.safe_dump(calibration_config))
+    (output / "calibration.json").unlink()
+    result = runner.invoke(cli.app, arguments)
+    assert result.exit_code == 0, result.output
+    assert rank_calls == 17
+    assert "Skipping quality refinement: no ranking batches" in result.output
+    assert "Starting quality refinement" not in result.output
 
     settings = tmp_path / "scoring.yaml"
     settings.write_text(
         yaml.safe_dump({
             "calibration_path": str(output / "calibration.json"),
             "generated": [{"name": "holdout", "answer_base_path": str(inputs)}],
-            "llm_config": {"auth_type": "azure_managed_identity"},
+            "llm_config": {
+                "auth_type": "azure_managed_identity",
+                "concurrent_requests": 1,
+            },
+            "cache_config": {
+                "type": cache_type,
+                "storage": {"type": "file", "base_dir": str(tmp_path / "cache")},
+                "database_name": "scoring.sqlite3",
+            },
         }),
         encoding="utf-8",
     )
     score_output = tmp_path / "scores"
     arguments = ["absolute-score", str(settings), str(score_output)]
     result = runner.invoke(cli.app, arguments)
+    assert isinstance(result.exception, ConnectionError)
+    assert score_calls == 2
+    assert not (score_output / "calibrated_absolute_scores-holdout.csv").exists()
+    result = runner.invoke(cli.app, arguments)
     assert result.exit_code == 0, result.output
     assert score_calls == 15
     assert (score_output / "calibrated_absolute_scores-holdout.csv").exists()
-    assert len(list(score_output.glob("scoring_run-*.json"))) == 1
-    result = runner.invoke(cli.app, [*arguments, "--resume"])
+    assert not list(score_output.glob("scoring_run-*.json"))
+    result = runner.invoke(cli.app, arguments)
     assert result.exit_code == 0, result.output
     assert score_calls == 15
+    assert "Skipping generation" in result.output
+    (score_output / "calibrated_absolute_scores-holdout.csv").unlink()
+    result = runner.invoke(cli.app, arguments)
+    assert result.exit_code == 0, result.output
+    assert score_calls == 15
+    scoring_config = yaml.safe_load(settings.read_text())
+    scoring_config["passes"] = 1
+    scoring_config["cache_config"] = {"type": "none", "storage": None}
+    settings.write_text(yaml.safe_dump(scoring_config))
+    result = runner.invoke(cli.app, [*arguments, "--resume"])
+    assert result.exit_code == 2, result.output
+    assert score_calls == 15
+    assert "No such option" in result.output
+    scoring_config["generated"].append({
+        "name": "new-holdout",
+        "answer_base_path": str(inputs),
+    })
+    settings.write_text(yaml.safe_dump(scoring_config))
+    result = runner.invoke(cli.app, arguments)
+    assert result.exit_code == 0, result.output
+    assert score_calls == 20
+    assert len(pd.read_csv(score_output / "calibrated_absolute_summary.csv")) == 2
+    (score_output / "calibrated_absolute_scores-holdout.csv").unlink()
+    result = runner.invoke(cli.app, arguments)
+    assert result.exit_code == 0, result.output
+    assert score_calls == 25
+    assert (score_output / "calibrated_absolute_scores-holdout.csv").exists()
 
 
 async def test_atomic_checkpoint_failure_keeps_previous_state(

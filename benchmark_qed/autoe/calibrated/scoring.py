@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import math
 import random
 import uuid
@@ -53,6 +54,8 @@ if TYPE_CHECKING:
     from benchmark_qed.config.llm_config import LLMConfig
 
 CALIBRATED_PROMPTS = Path(calibrated_prompts.__file__).parent
+
+log: logging.Logger = logging.getLogger(__name__)
 
 _PERCENTILE_ORDER = (50, 75, 25)
 _MAX_SEMANTIC_ATTEMPTS = 3
@@ -619,6 +622,13 @@ async def _rank_batch(
             owner_id=owner_id,
             logical_key=logical_key,
         )
+        if not published.accepted and published.value is None:
+            log.warning(
+                "Calibration cache lease was lost for key %s; the validated "
+                "ranking is not cached and may be recomputed on a rerun.",
+                cache_key,
+            )
+            return response
         return BatchRankingResponse.model_validate(published.value)
     finally:
         heartbeat.cancel()
@@ -703,8 +713,11 @@ async def _rank_batches_bounded(
     cache_metadata: dict[str, Any],
     phase: Literal["initial", "refinement"] = "initial",
     run: CalibratedRunState,
+    progress_callback: Callable[[str, str, int, int], None] | None = None,
 ) -> list[BatchRankingResponse]:
     """Rank batches without allowing cache work to exceed request concurrency."""
+    if progress_callback is not None:
+        progress_callback(criterion.name, phase, 0, len(batches))
     work_queue: asyncio.Queue[tuple[int, list[str]]] = asyncio.Queue()
     for batch_index, batch in enumerate(batches):
         work_queue.put_nowait((batch_index, batch))
@@ -743,6 +756,8 @@ async def _rank_batches_bounded(
             if stored is None:
                 await run.record(request, response.model_dump())
             responses[batch_index] = response
+            if progress_callback is not None:
+                progress_callback(criterion.name, phase, len(responses), len(batches))
 
     worker_count = max(1, min(llm_config.concurrent_requests, len(batches)))
     tasks = [asyncio.create_task(worker()) for _ in range(worker_count)]
@@ -781,8 +796,13 @@ async def calibrate_answers(
     state_storage: Storage | None = None,
     state_key: str = "calibration_run.json",
     resume: bool = False,
+    progress_callback: Callable[[str, str, int, int], None] | None = None,
 ) -> dict[str, Any]:
-    """Build hash-bound scales; optionally checkpoint and resume via storage."""
+    """Build hash-bound scales; optionally checkpoint and resume via storage.
+
+    The progress callback receives criterion, phase, completed batches, and total
+    batches at phase start and after each validated batch, including reused work.
+    """
     if not math.isfinite(k_factor) or k_factor <= 0:
         msg = "k_factor must be positive"
         raise ValueError(msg)
@@ -858,6 +878,7 @@ async def calibrate_answers(
                 cache_metadata=cache_metadata,
                 phase=phase,
                 run=run,
+                progress_callback=progress_callback,
             )
             for batch, response in zip(phase_batches, responses, strict=True):
                 ranking = [
@@ -972,6 +993,13 @@ async def _score_one_pass(
             owner_id=owner_id,
             logical_key=logical_key,
         )
+        if not published.accepted and published.value is None:
+            log.warning(
+                "Scoring cache lease was lost for key %s; the validated "
+                "judgment is not cached and may be recomputed on a rerun.",
+                cache_key,
+            )
+            return response
         return AbsoluteScoreResponse.model_validate(published.value)
     finally:
         heartbeat.cancel()

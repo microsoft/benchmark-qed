@@ -62,6 +62,12 @@ anchors (default: `8`; `0` disables refinement). Pairs are selected once, with
 deterministic tie-breaking, and Elo updates follow the selected order regardless
 of request completion order.
 
+The CLI reports loaded answer counts and the concurrency limit before ranking.
+Each criterion has separate initial/refinement progress with completed/total
+batch counts, elapsed time, and an activity spinner while waiting for responses.
+Phase starts and completions are also printed for redirected output. Completed
+counts include reused judgments; phases with no batches are explicitly skipped.
+
 Calibration fails rather than publishing a partial scale when any
 level is empty. Completed batch rankings are cached in
 `.benchmark_qed_cache/absolute_calibrate/absolute_calibrate.sqlite3`.
@@ -95,8 +101,8 @@ llm_config:
   concurrent_requests: 2
 ```
 
-The command writes `calibration.json`, `calibration_run.json`,
-`calibration_summary.csv`, and `model_usage.json`. Keep `calibration.json`
+The command writes `calibration.json`, `calibration_summary.csv`, and
+`model_usage.json`. Keep `calibration.json`
 immutable when comparing benchmark runs.
 
 `calibration.json` records the refinement budget in `policy` and labels each
@@ -123,27 +129,35 @@ is not removed.
 
 ### Resume and completed runs
 
-The CLI persists every successful judgment before proceeding, even when the
-judgment cache is disabled. Local checkpoint and calibration-artifact writes
-use atomic replacement; configured storage backends replace individual objects.
-Use one process per output directory.
+Both commands follow the standard evaluation reuse behavior. Rerun the same
+command after an interruption; no resume flag is needed:
 
 ```sh
-benchmark-qed autoe absolute-calibrate settings.yaml output --resume
+benchmark-qed autoe absolute-calibrate settings.yaml output
 ```
 
-`--resume` validates the exact manifest and replays completed judgments in
-canonical order. Changed inputs, criteria, policy, prompts, or judge
-configuration are rejected. A completed run is sealed: resuming it verifies
-the recorded result without new LLM calls. Starting without `--resume` in a
-directory that already contains a run checkpoint fails; choose a new output
-directory for another run.
+If `calibration.json` exists, calibration reads it and skips generation.
+Scoring similarly reuses each existing `calibrated_absolute_scores-<condition>.csv`
+and generates only missing conditions. Summaries are rebuilt from those outputs.
+Existing outputs take precedence over input or configuration changes, just as
+with pairwise evaluations. Delete the relevant output or choose a new output
+directory to apply changes. Calibration artifact integrity and judge compatibility
+are still checked when scoring new answers.
+
+When an output is missing, the configured judgment cache reuses completed
+judgments and only missing judgments call the model. With caching disabled,
+an interrupted evaluation repeats its judgments. To force fresh judgments,
+remove the relevant completed output (or choose a new output directory) and
+disable or clear the judgment cache. Use one process per output directory.
+Legacy CLI checkpoint files are ignored; they do not prevent reruns or bypass
+cache settings.
 
 Python callers can pass a GraphRAG `state_storage` to `calibrate_answers` or
 `score_answers`, optionally override `state_key`, and set `resume=True`.
 Without `state_storage`, the API still returns a verified calibration artifact
 but does not persist run checkpoints. The CLI supplies the configured local or
-remote output storage automatically.
+remote output storage for completed outputs; explicit run checkpoints remain
+an opt-in Python API feature with strict manifest matching.
 
 The generated scoring `settings.yaml` follows this schema:
 
@@ -171,19 +185,16 @@ credential-safe model configuration. Each percentile pass has its own identity,
 even when small levels cause p50/p75/p25 to select identical exemplars.
 Agreement therefore reflects separate judgments, not copies of one cache hit.
 
-Scoring writes a hash-bound `scoring_run-<condition-hash>.json` checkpoint per
-condition, including the calibration artifact hash, target inputs, judge
-identity, pass records, and final results:
+Rerun scoring with the same command:
 
 ```sh
-benchmark-qed autoe absolute-score settings.yaml output --resume
+benchmark-qed autoe absolute-score settings.yaml output
 ```
 
-Existing conditions resume only if their manifests match; conditions not yet
-started begin normally. Successful concurrent judgments are retained if another
-judgment fails. Set `cache_config.type: none` with `storage: null` and use a new
-output directory for fresh judgments; `--resume` deliberately reuses checkpoint
-results independently of cache settings.
+Completed condition CSVs are reused, and new conditions begin normally.
+Successful concurrent judgments are retained in the configured persistent cache
+if another judgment fails. Set `cache_config.type: none` with `storage: null`
+and remove the relevant score CSV (or use a new output directory) for fresh judgments.
 
 Input JSON files must contain `question_id`, `question_text`, and `answer`.
 Use `--question-id-key`, `--question-text-key`, and `--answer-text-key` to map

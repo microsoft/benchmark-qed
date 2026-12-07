@@ -252,6 +252,10 @@ and user `.txt` templates in
 The scoring code serializes criteria, answer items, and exemplars as JSON before
 substituting them into the user templates.
 
+Judges evaluate each answer against its own question and the stated criterion.
+They receive opaque aliases rather than condition names or source/question IDs;
+calibration retains the alias mappings for auditing.
+
 The downloadable `example_answers` archive contains all files referenced by
 the generated settings below.
 
@@ -325,6 +329,22 @@ Follow these steps to build a frozen five-level scale:
       LLM configuration, and a persistent SQLite cache under
       `.benchmark_qed_cache/absolute_calibrate`.
 
+    The generated calibration defaults match the reference document-ranking
+    pipeline's three initial appearances per answer and Elo K-factor of 24:
+
+    ```yaml
+    appearances: 3
+    refinement_batches: 8
+    max_batch_size: 5
+    k_factor: 24.0
+    initial_rating: 1500.0
+    ```
+
+    After the initial rankings, refinement re-compares up to eight adjacent
+    pairs with the smallest initial Elo gaps, without anchors. The pairs are
+    selected once, and judgments update Elo in deterministic order. Set
+    `refinement_batches: 0` to disable this step.
+
 5. **Run the absolute calibration:**
 
     ```sh
@@ -343,24 +363,34 @@ Follow these steps to build a frozen five-level scale:
         --account-url https://<account>.blob.core.windows.net
     ```
 
+    While running, the command reports answer counts per condition, the total
+    calibration population, and the concurrency limit. Each criterion shows
+    initial and refinement phase starts, completed/total ranking batches, and
+    elapsed time. Completed counts include cached judgments; a spinner remains
+    active while model requests are pending. Empty refinement phases are
+    explicitly skipped.
+
     The command writes:
 
     - `output/calibration.json`: frozen items, Elo ratings, level assignments,
       exemplars, judgments, and hash-bound provenance.
-    - `output/calibration_run.json`: persistent checkpoint for `--resume`.
     - `output/calibration_summary.csv`: answer counts per level and criterion,
-      plus refinement-stability metrics.
+      plus refinement Spearman correlation and changed-pair-order fraction.
+      These measure stability, not whether refinement improved accuracy.
     - `output/model_usage.json`: model usage metrics.
 
     Calibration fails instead of publishing a partial scale if any of Levels
-    1-5 is empty. Resume the same interrupted or completed run with:
+    1-5 is empty. Rerun an interrupted or completed evaluation with:
 
     ```sh
-    uv run benchmark-qed autoe absolute-calibrate settings.yaml output --resume
+    uv run benchmark-qed autoe absolute-calibrate settings.yaml output
     ```
 
-    Changed inputs, settings, or prompts require a new output directory. Older
-    calibration artifacts must be regenerated to use the verified schema.
+    Existing `calibration.json` is reused without new model calls. Otherwise,
+    the configured cache recovers completed judgments. Delete `calibration.json`
+    or choose a new output directory to apply input or configuration changes.
+    Older calibration artifacts must be regenerated to use the verified
+    schema-version-2 format.
 
 <hr class="section-divider">
 
@@ -431,6 +461,12 @@ Follow these steps to score unseen answers without changing the frozen scale:
       inputs, pass count, LLM configuration, and a persistent SQLite cache
       under `.benchmark_qed_cache/absolute_score`.
 
+    Use the same model, provider, sampling parameters, and packaged calibration
+    and scoring prompt contents as in calibration. Scoring verifies the
+    artifact's hashes and replays its judgments before using the scale.
+    Changes to judge configuration or prompt contents require a new
+    calibration; changing request concurrency alone does not.
+
     The generated settings point to the sibling frozen scale:
 
     ```yaml
@@ -479,11 +515,27 @@ Follow these steps to score unseen answers without changing the frozen scale:
     `calibrated_absolute_scores-graphrag_global.csv`,
     `calibrated_absolute_summary.csv`, and `model_usage.json`. The detailed
     score CSV retains pass votes, evidence, confidence, rationale, and
-    borderline status for auditing.
+    borderline status for auditing. Each percentile pass requests a separate
+    judgment, even when small levels select identical exemplars.
 
-    Both stages cache only fully validated structured judgments. Interrupted
-    runs reuse completed batch rankings or exemplar passes. Set
-    `cache_config.type: none` with `storage: null` to force fresh judgments.
+    Resume scoring with:
+
+    ```sh
+    uv run benchmark-qed autoe absolute-score settings.yaml output
+    ```
+
+    Existing condition CSVs are reused without new model calls; conditions
+    not yet completed begin normally, reusing cached judgments when available.
+
+    Both stages cache only fully validated structured judgments. No resume flag
+    is needed. Existing outputs take precedence over configuration changes.
+    For fresh judgments, set `cache_config.type: none` with `storage: null`
+    **and remove the relevant completed output or use a new output directory**.
+    Legacy run checkpoints are ignored by the CLI; strict checkpoints remain
+    an opt-in Python API feature. Use one process per
+    output directory. See [Evaluation Caches](cli/cache.md) for cache controls
+    and [Calibrated Absolute Scoring](cli/autoe.md#calibrated-absolute-scoring)
+    for the full reuse and compatibility rules.
 
     To compare these results with repeated direct one-shot 1-5 judgments, run
     the [calibrated absolute baseline notebook](notebooks/calibrated_absolute_baseline.ipynb).

@@ -359,15 +359,22 @@ scoring identities include the percentile pass. Identical repeated batches
 and identical exemplar sets therefore still receive separate judgments.
 Repeating the exact same run can reuse each corresponding cached judgment.
 
+If a cache lease is lost before publication, an existing canonical cached
+judgment is reused. If none exists, the valid model judgment is still included
+in the evaluation and a warning explains that it was not cached. A later rerun
+may recompute that judgment when there is no completed output to reuse.
+
 The current policy version is 3. Older entries remain on disk but are not
 reused. Editing any ranking or exemplar prompt changes its fingerprint,
 invalidating cache reuse and checkpoint compatibility automatically.
 
-The CLI also writes validated run checkpoints to the output directory. These
-are separate from judgment caches and retain successful results even with
-`type: none`. `--resume` requires matching inputs, policy, prompts, and judge
-configuration and can verify a completed run without further LLM calls.
-To obtain fresh judgments, disable caching and use a new output directory.
+The CLI automatically reuses `calibration.json` and completed per-condition
+score CSVs before consulting the judgment cache. No resume flag is needed.
+Missing outputs are regenerated using cached judgments, including after an
+interruption. With `type: none`, interrupted work is not retained by the CLI.
+Legacy run checkpoints are ignored; explicit strict checkpoints remain available
+through the Python API. To obtain fresh judgments, disable caching and remove
+the relevant completed outputs or use a new output directory.
 
 For example, a scoring cache can be configured as:
 
@@ -388,7 +395,7 @@ benchmark-qed cache inspect \
 ```
 
 Use `type: none` with `storage: null` to bypass judgment caches. This does not
-modify the frozen calibration state or discard run checkpoints. See
+modify the frozen calibration state or bypass completed outputs. See
 [Calibrated Absolute Scoring](autoe.md#calibrated-absolute-scoring) for both stages.
 
 ## Output files versus cached judgments
