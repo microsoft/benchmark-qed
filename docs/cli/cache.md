@@ -3,7 +3,8 @@
 BenchmarkQED can cache individual LLM evaluations so interrupted or repeated
 runs do not need to make the same model calls again. Standard and differential
 pairwise scoring, reference scoring, standard single-RAG assertion scoring,
-chunk-assertion scoring, and retrieval relevance assessment use the shared
+chunk-assertion scoring, calibrated absolute scoring, and retrieval relevance
+assessment use the shared
 GraphRAG cache configuration format.
 
 ## Migrating existing cache configuration
@@ -60,8 +61,9 @@ cache_config = create_default_cache_config(
 )
 ```
 
-Standard pairwise, reference, assertion, and chunk-assertion configurations now
-enable persistent SQLite judgment caching by default. Select `type: none` with
+Standard pairwise, differential pairwise, reference, assertion, chunk-assertion,
+and calibrated absolute configurations enable persistent SQLite judgment
+caching by default. Select `type: none` with
 `storage: null` when every run must issue fresh provider requests.
 
 ## Cache backends
@@ -72,8 +74,16 @@ Set `cache_config.type` to one of:
 |---|---|---|
 | `sqlite` | Persistent, local file | Recommended for normal runs, resumability, and concurrent processes. |
 | `json` | Persistent GraphRAG storage | Useful when JSON entries are preferred over a SQLite database. |
-| `memory` | Current process only | Deduplicates work within one process but cannot resume a later run. |
-| `none` | None | Forces every required LLM evaluation to run. |
+| `memory` | Lifetime of one cache instance | Reuses work within that instance; new instances start empty, even in the same process. |
+| `none` | None | Does not retain completed judgments for later reuse. |
+
+Most scoring entry points construct a new cache instance for each invocation,
+so memory caches do not carry judgments into a second invocation. Relevance
+raters retain their cache for the lifetime of the rater instance. Use JSON or
+SQLite when reuse across separate invocations is required.
+
+Disabling the cache does not disable in-run batching or deduplication, and it
+does not bypass existing output-file reuse described below.
 
 A SQLite configuration has this shape:
 
@@ -324,6 +334,69 @@ This cache applies only to the standard single-RAG `AssertionConfig` path.
 Multi-RAG and hierarchical assertion scoring do not use this cache. The
 chunk-assertion workflow has its own cache at assertion/chunk granularity under
 `.benchmark_qed_cache/chunk_assertions`.
+
+## Calibrated absolute cache behavior
+
+The calibration and scoring stages use separate cache locations by default:
+
+| Stage | Default directory | SQLite database |
+|---|---|---|
+| Calibration | `.benchmark_qed_cache/absolute_calibrate` | `absolute_calibrate.sqlite3` |
+| Exemplar scoring | `.benchmark_qed_cache/absolute_score` | `absolute_score.sqlite3` |
+
+Calibration caches completed, validated rankings of answer batches. Scoring
+caches completed, validated judgments for a target answer, criterion, and set of
+level exemplars. Interrupted runs can reuse those completed judgments.
+Initial calibration rankings and refinement comparisons use separate cache
+identities, even when their answer batches are identical. Refinement therefore
+gets a fresh judgment rather than replaying the initial comparison; subsequent
+runs can reuse the cached refinement judgment.
+
+Identity includes the full run fingerprint, judgment inputs, criterion,
+credential-safe model/provider configuration, policy version, and prompt
+contents. Ranking identities include the phase and scheduled batch index;
+scoring identities include the percentile pass. Identical repeated batches
+and identical exemplar sets therefore still receive separate judgments.
+Repeating the exact same run can reuse each corresponding cached judgment.
+
+If a cache lease is lost before publication, an existing canonical cached
+judgment is reused. If none exists, the valid model judgment is still included
+in the evaluation and a warning explains that it was not cached. A later rerun
+may recompute that judgment when there is no completed output to reuse.
+
+The current policy version is 3. Older entries remain on disk but are not
+reused. Editing any ranking or exemplar prompt changes its fingerprint,
+invalidating cache reuse and checkpoint compatibility automatically.
+
+The CLI automatically reuses `calibration.json` and completed per-condition
+score CSVs before consulting the judgment cache. No resume flag is needed.
+Missing outputs are regenerated using cached judgments, including after an
+interruption. With `type: none`, interrupted work is not retained by the CLI.
+Legacy run checkpoints are ignored; explicit strict checkpoints remain available
+through the Python API. To obtain fresh judgments, disable caching and remove
+the relevant completed outputs or use a new output directory.
+
+For example, a scoring cache can be configured as:
+
+```yaml
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/absolute_score
+  database_name: absolute_score.sqlite3
+```
+
+Inspect it with:
+
+```sh
+benchmark-qed cache inspect \
+  .benchmark_qed_cache/absolute_score/absolute_score.sqlite3
+```
+
+Use `type: none` with `storage: null` to bypass judgment caches. This does not
+modify the frozen calibration state or bypass completed outputs. See
+[Calibrated Absolute Scoring](autoe.md#calibrated-absolute-scoring) for both stages.
 
 ## Output files versus cached judgments
 
