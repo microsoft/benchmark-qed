@@ -997,7 +997,10 @@ def _clustered_permutation_two_groups(
         if perm_stat >= obs_stat:
             count_extreme += 1
 
-    p_value = count_extreme / n_permutations
+    # The observed labelling is itself one of the permutations, so the
+    # Monte-Carlo p-value is (count + 1) / (n + 1) and never 0
+    # (Phipson & Smyth, 2010).
+    p_value = (count_extreme + 1) / (n_permutations + 1)
 
     omnibus = OmnibusTestResult(
         test_name="Clustered permutation test",
@@ -1094,7 +1097,10 @@ def _clustered_permutation_k_groups(
         if perm_stat >= obs_stat:
             count_extreme += 1
 
-    p_value = count_extreme / n_permutations
+    # The observed labelling is itself one of the permutations, so the
+    # Monte-Carlo p-value is (count + 1) / (n + 1) and never 0
+    # (Phipson & Smyth, 2010).
+    p_value = (count_extreme + 1) / (n_permutations + 1)
 
     omnibus = OmnibusTestResult(
         test_name="Clustered permutation test (F-statistic)",

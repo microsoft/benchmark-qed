@@ -1,0 +1,4 @@
+{
+  "type": "patch",
+  "description": "Clustered permutation test: report (count + 1) / (n + 1) so the p-value is never 0 and can be passed to combine_pvalues"
+}
