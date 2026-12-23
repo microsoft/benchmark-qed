@@ -871,6 +871,10 @@ output_dir/
   model_usage.json
 ```
 
+The console summary and failed-assertion tables include `question_id`, as do
+the score and summary CSVs, so results can be matched to the input questions.
+Long question IDs wrap across lines in console tables rather than being truncated.
+
 ### Evaluation Behavior and Limitations
 
 - Existing `config init autoe_assertion` and `autoe assertion-scores` defaults
