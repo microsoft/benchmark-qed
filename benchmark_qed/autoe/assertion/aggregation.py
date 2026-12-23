@@ -258,7 +258,8 @@ def summarize_hierarchical_by_question(
 
     # Basic aggregations
     summary = (
-        aggregated_df.groupby("question")
+        aggregated_df
+        .groupby("question")
         .agg(
             assertions_passed=("global_score", lambda x: (x == 1).sum()),
             assertions_failed=("global_score", lambda x: (x == 0).sum()),
@@ -278,7 +279,8 @@ def summarize_hierarchical_by_question(
     # n_with_both: has_discovery=True AND n_supporting_passed > 0
     # n_support_only: n_supporting_passed > 0 AND has_discovery=False
     both_counts = (
-        aggregated_df.groupby("question")
+        aggregated_df
+        .groupby("question")
         .apply(  # type: ignore[call-overload]
             lambda g: pd.Series({
                 "n_with_both": (
@@ -307,7 +309,8 @@ def summarize_hierarchical_by_question(
 
     # Compute deduplicated supporting assertion stats
     unique_stats = (
-        aggregated_df.groupby("question")
+        aggregated_df
+        .groupby("question")
         .apply(  # type: ignore[call-overload]
             _compute_unique_supporting_stats,
             include_groups=False,  # type: ignore[arg-type]
@@ -351,11 +354,12 @@ def summarize_standard_scores(
                 avg_question_pass_rate.
     """
     summary_by_assertion = (
-        assertion_scores.groupby(["question", "assertion"])
+        assertion_scores
+        .groupby(["question", "assertion"])
         .agg(
             score=(
                 "score",
-                lambda x: int(x.mean() > pass_threshold),
+                lambda x: int(np.asarray(x, dtype=float).mean() > pass_threshold),
             ),
             scores=("score", list),
         )
@@ -363,10 +367,11 @@ def summarize_standard_scores(
     )
 
     summary_by_question = (
-        summary_by_assertion.groupby(["question"])
+        summary_by_assertion
+        .groupby(["question"])
         .agg(
-            success=("score", lambda x: (x == 1).sum()),
-            fail=("score", lambda x: (x == 0).sum()),
+            success=("score", lambda x: int(np.count_nonzero(np.asarray(x) == 1))),
+            fail=("score", lambda x: int(np.count_nonzero(np.asarray(x) == 0))),
         )
         .reset_index()
     )
@@ -381,8 +386,8 @@ def summarize_standard_scores(
     summary_by_assertion = summary_by_assertion.drop(columns=["scores"])
 
     # Overall metrics
-    total_success = int(summary_by_question["success"].sum())
-    total_fail = int(summary_by_question["fail"].sum())
+    total_success = int(summary_by_question["success"].to_numpy(dtype=int).sum())
+    total_fail = int(summary_by_question["fail"].to_numpy(dtype=int).sum())
     total_assertions = total_success + total_fail
     overall_accuracy = total_success / total_assertions if total_assertions > 0 else 0.0
 
@@ -392,7 +397,9 @@ def summarize_standard_scores(
         summary_by_question["success"] + summary_by_question["fail"]
     )
     num_questions = len(summary_by_question)
-    avg_question_pass_rate = float(summary_by_question["pass_rate"].mean())
+    avg_question_pass_rate = float(
+        summary_by_question["pass_rate"].to_numpy(dtype=float).mean()
+    )
 
     eval_stats: dict[str, object] = {
         "total_assertions": total_assertions,
@@ -443,21 +450,29 @@ def compute_hierarchical_eval_summary(
             - num_questions: number of unique questions
     """
     total_assertions = len(aggregated)
-    passed_assertions = int((aggregated["global_score"] == 1).sum())
+    passed_assertions = int(
+        np.count_nonzero(aggregated["global_score"].to_numpy() == 1)
+    )
     failed_assertions = total_assertions - passed_assertions
 
-    overridden_count = int(
-        aggregated["global_score_overridden"].sum()
+    overridden_count = (
+        int(aggregated["global_score_overridden"].to_numpy(dtype=int).sum())
         if "global_score_overridden" in aggregated.columns
         else 0
     )
-    discovery_count = int(aggregated["has_discovery"].sum())
+    discovery_count = int(aggregated["has_discovery"].to_numpy(dtype=int).sum())
 
     # Per-question metrics (average per question, then mean across)
     per_q = aggregated.groupby("question")
-    avg_global_pass_rate = float(per_q["global_score"].mean().mean())
-    avg_support_level = float(per_q["support_level"].mean().mean())
-    discovery_rate = float(per_q["has_discovery"].mean().mean())
+    avg_global_pass_rate = float(
+        np.asarray(per_q["global_score"].mean(), dtype=float).mean()
+    )
+    avg_support_level = float(
+        np.asarray(per_q["support_level"].mean(), dtype=float).mean()
+    )
+    discovery_rate = float(
+        np.asarray(per_q["has_discovery"].mean(), dtype=float).mean()
+    )
 
     # Supporting pass rate: count all evaluations per question
     # (no deduplication, same as multi-RAG pipeline)
@@ -483,8 +498,12 @@ def compute_hierarchical_eval_summary(
 
     if not passed_df.empty:
         per_q_passed = passed_df.groupby("question")
-        support_level_passed = float(per_q_passed["support_level"].mean().mean())
-        discovery_rate_passed = float(per_q_passed["has_discovery"].mean().mean())
+        support_level_passed = float(
+            np.asarray(per_q_passed["support_level"].mean(), dtype=float).mean()
+        )
+        discovery_rate_passed = float(
+            np.asarray(per_q_passed["has_discovery"].mean(), dtype=float).mean()
+        )
 
         per_q_supp_rates_passed: list[float] = []
         for _, group in per_q_passed:

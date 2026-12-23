@@ -20,6 +20,22 @@ To perform pairwise scoring with your configuration file, use:
 benchmark-qed autoe pairwise-scores ./local/pairwise_test/settings.yaml ./local/pairwise_test/output
 ```
 
+The generated configuration enables a persistent SQLite cache by default.
+Completed LLM judgments are reused when the same questions, answers, criteria,
+trials, prompts, and model configuration are evaluated again. See
+[Evaluation Caches](cache.md) for backend choices, inspection, clearing, and
+reproducibility guidance.
+
+Useful pairwise options include:
+
+| Option | Default | Description |
+|---|---|---|
+| `--alpha` | `0.05` | P-value threshold used by the significance analysis. |
+| `--exclude-criteria` | `[]` | Criterion name to exclude; repeat the option to exclude several. |
+| `--print-model-usage` | `false` | Print model usage statistics after scoring. |
+| `--include-score-id-in-prompt` / `--no-include-score-id-in-prompt` | enabled | Add a unique score ID to provider requests. This can avoid provider-side prompt caching, but it does not bypass `cache_config`. |
+| `--question-id-key` | `question_id` | Input field used to match questions across conditions. |
+
 If your config lives in Azure Blob Storage, pass a `blob://` URI and supply credentials inline with `--account-url` (managed identity) or `--connection-string`:
 
 ```sh
@@ -87,6 +103,7 @@ Top-level configuration for scoring a set of conditions.
 | `criteria` | `list[Criteria]` | `pairwise_scores_criteria()` | List of criteria to use for scoring. |
 | `llm_config` | `LLMConfig` | `LLMConfig()` | Configuration for the LLM used in scoring. |
 | `trials` | `int` | `4` | Number of trials to run for each condition. |
+| `cache_config` | `CacheConfig` | SQLite under `.benchmark_qed_cache/pairwise` | Cache for completed pairwise judgements. Use `type: none` to disable it. |
 
 ---
 
@@ -117,6 +134,13 @@ question_sets:
 
 trials: 4
 
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/pairwise
+  database_name: pairwise.sqlite3
+
 llm_config:
   auth_type: api_key
   model: gpt-4.1
@@ -131,6 +155,100 @@ OPENAI_API_KEY=your-secret-api-key-here
 ```
 
 >💡 Note: The api_key field uses an environment variable reference `${OPENAI_API_KEY}`. Make sure to define this variable in a .env file or your environment before running the application.
+
+Each question, criterion, and trial has an independent cache entry. The cache
+identity includes both answers and their labels, the trial number, prompts,
+model/provider configuration, and call arguments. This preserves
+counterbalancing and repeated-trial behavior while allowing interrupted runs to
+resume. Changing any of those values causes a fresh judgement.
+
+### Using the Pairwise Cache
+
+SQLite is the recommended backend and is enabled in newly generated pairwise
+configurations:
+
+```yaml
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/pairwise
+  database_name: pairwise.sqlite3
+```
+
+The supported backends are:
+
+- `sqlite`: persistent local database; recommended for resumable runs and
+  concurrent processes.
+- `json`: persistent JSON entries in the configured GraphRAG storage.
+- `memory`: process-local only; nothing is available to a later run.
+- `none`: disables pairwise judgment caching.
+
+To temporarily force new LLM judgments:
+
+```yaml
+cache_config:
+  type: none
+  storage: null
+```
+
+Inspect the default SQLite cache with:
+
+```sh
+benchmark-qed cache inspect \
+  .benchmark_qed_cache/pairwise/pairwise.sqlite3
+```
+
+Pairwise output files and judgment caching are separate. If a comparison CSV
+already exists in the output directory, the CLI skips that comparison before
+consulting the judgment cache. To fully recompute it, use a new output
+directory (or remove that comparison CSV) and also disable, relocate, or clear
+the judgment cache.
+
+The cache remains local when `input_storage` or `output_storage` uses Azure Blob
+Storage. For full backend examples and safe clearing instructions, see
+[Evaluation Caches](cache.md).
+
+---
+
+## Differential Pairwise Scoring
+
+Differential pairwise scoring first extracts common and unique content from the
+two answers, then judges only the unique content. Generate a configuration and
+run it with:
+
+```sh
+benchmark-qed config init autoe_differential_pairwise ./local/differential_test
+benchmark-qed autoe differential-pairwise-scores \
+  ./local/differential_test/settings.yaml \
+  ./local/differential_test/output
+```
+
+New configurations enable a stage-aware SQLite cache:
+
+```yaml
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/differential_pairwise
+  database_name: differential_pairwise.sqlite3
+```
+
+Extraction and verdict results are stored independently. Consequently:
+
+- A judge failure resumes from a successful extraction.
+- Changing criteria or judge prompts recomputes verdicts but reuses compatible
+  extractions.
+- Changing answers, trial/order, extraction prompts, model/provider, or call
+  arguments recomputes extraction and its dependent verdict.
+- Every trial has its own entries, preserving stochastic trials and
+  counterbalancing.
+
+Set `cache_config.type: none` and `storage: null` to force fresh extraction and
+verdict calls. Existing output CSVs still take precedence over the stage cache;
+remove or relocate both when fully recomputing a comparison. See
+[Evaluation Caches](cache.md) for inspection and clearing instructions.
 
 ---
 
@@ -191,6 +309,10 @@ To perform reference-based scoring with your configuration file, run:
 benchmark-qed autoe reference-scores ./local/reference_test/settings.yaml ./local/reference_test/output
 ```
 
+New reference configurations enable a persistent SQLite cache. Successful
+question/criterion/trial judgments are saved immediately, so interrupted runs
+can resume and unchanged reruns avoid duplicate LLM calls.
+
 For information about the `config init` command, see: [Config Init CLI](config_init.md)
 
 ---
@@ -229,6 +351,7 @@ Top-level configuration for scoring generated answers against a reference.
 | `score_max` | `int` | `10` | Maximum score for each criterion. |
 | `llm_config` | `LLMConfig` | `LLMConfig()` | Configuration for the LLM used in scoring. |
 | `trials` | `int` | `4` | Number of trials to run for each condition. |
+| `cache_config` | `CacheConfig` | SQLite under `.benchmark_qed_cache/reference` | Cache for completed reference judgments. |
 
 ---
 
@@ -257,6 +380,13 @@ score_max: 10
 
 trials: 4
 
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/reference
+  database_name: reference.sqlite3
+
 llm_config:
   model: "gpt-4.1"
   auth_type: "api_key"
@@ -275,6 +405,30 @@ OPENAI_API_KEY=your-secret-api-key-here
 ```
 
 >💡 Note: The api_key field uses an environment variable reference `${OPENAI_API_KEY}`. Make sure to define this variable in a .env file or your environment before running the application.
+
+Each question, criterion, and trial is cached independently. The cache identity
+also includes the reference and generated answers, score range, prompts,
+model/provider, call arguments, and score-ID mode. Trials therefore remain
+counterbalanced and stochastic samples are not collapsed.
+
+To force fresh judgments:
+
+```yaml
+cache_config:
+  type: none
+  storage: null
+```
+
+Inspect the default cache with:
+
+```sh
+benchmark-qed cache inspect .benchmark_qed_cache/reference/reference.sqlite3
+```
+
+Reference output CSVs are rewritten on each command invocation; cache hits
+avoid the LLM calls used to produce those rows. The SQLite path remains local
+when input or output storage uses Azure Blob Storage. See
+[Evaluation Caches](cache.md) for all backends and clearing guidance.
 
 ---
 
@@ -295,6 +449,7 @@ benchmark-qed autoe assertion-scores config.yaml
 ```
 
 The command auto-detects the config format:
+
 - **Single-RAG**: Config has `generated` key → requires output argument
 - **Multi-RAG**: Config has `rag_methods` key → output in config, includes significance testing
 
@@ -313,6 +468,12 @@ benchmark-qed config init autoe_assertion ./local/assertion_test --storage-type 
 For information about the `config init` command, refer to: [Config Init CLI](config_init.md)
 
 ---
+
+### Negative assertions
+
+For the separate single-RAG workflow with negative-assertion judge prompts, see
+[Negative Assertion-Based Scoring Configuration](#negative-assertion-based-scoring-configuration).
+The standard assertion configuration and prompt defaults remain unchanged.
 
 ### Single-RAG Configuration (Legacy)
 
@@ -347,6 +508,7 @@ Top-level configuration for scoring generated answers against assertions.
 | `pass_threshold` | `float` | `0.5` | Threshold for passing the assertion score. |
 | `llm_config` | `LLMConfig` | `LLMConfig()` | Configuration for the LLM used in scoring. |
 | `trials` | `int` | `4` | Number of trials to run for each assertion. |
+| `cache_config` | `CacheConfig` | SQLite under `.benchmark_qed_cache/assertion` | Cache for completed question/assertion/trial judgments. Use `type: none` to disable it. |
 
 ---
 
@@ -367,6 +529,13 @@ pass_threshold: 0.5
 
 trials: 4
 
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/assertion
+  database_name: assertion.sqlite3
+
 llm_config:
   auth_type: api_key
   model: gpt-4.1
@@ -381,6 +550,37 @@ OPENAI_API_KEY=your-secret-api-key-here
 ```
 
 >💡 Note: The api_key field uses an environment variable reference `${OPENAI_API_KEY}`. Make sure to define this variable in a .env file or your environment before running the application.
+
+The cache identity includes the question, answer, assertion, trial, prompts,
+model/provider, call arguments, and score-ID mode. Completed trials are
+persisted immediately and reused after an interrupted or repeated run. Inspect
+the default cache with:
+
+```sh
+benchmark-qed cache inspect \
+  .benchmark_qed_cache/assertion/assertion.sqlite3
+```
+
+To force fresh judgments, set:
+
+```yaml
+cache_config:
+  type: none
+  storage: null
+```
+
+Changing the model, provider, Azure endpoint, API version, call arguments,
+prompt contents, question, answer, assertion, trial, or score-ID mode produces
+new entries. Old entries remain stored and become reusable if their previous
+configuration is restored. Concurrency, retries, `pass_threshold`, `top_k`, and
+credentials do not affect judgment identity. Changing the cache path or
+database selects a different store rather than deleting the original entries.
+See [Evaluation Caches](cache.md#standard-assertion-score-cache-behavior) for
+the complete invalidation and reuse rules.
+
+This answer-level cache is currently limited to this single-RAG configuration.
+It is separate from chunk-assertion caching and is not used by the multi-RAG or
+hierarchical assertion paths.
 
 > 📋 Assertions json example:
 ```json
@@ -511,6 +711,186 @@ output_dir/
 
 ---
 
+## Negative Assertion-Based Scoring Configuration
+
+This section describes the configuration schema for evaluating generated answers
+against assertions that require specified content to be absent. The
+`negative-assertion-scores` command supports **single-RAG evaluation** and uses
+separate prompts that handle both positive and negative assertions.
+
+For model configuration, see [LLM Configuration](llm_config.md). For a complete
+walkthrough, see [Scoring RAG answers against negative assertions](../developing.md#scoring-rag-answers-against-negative-assertions).
+
+### CLI Usage
+
+```sh
+benchmark-qed autoe negative-assertion-scores config.yaml output_dir
+```
+
+Both the configuration path and output directory are required. The command
+supports the same JSON-key, model-usage, score-ID, and storage options as
+single-RAG `assertion-scores`. Use
+`benchmark-qed autoe negative-assertion-scores --help` for all options.
+
+To create a template configuration file, run:
+
+```sh
+benchmark-qed config init autoe_negative_assertion ./local/negative_assertion_test
+```
+
+To create a template with active Azure Blob Storage configuration:
+
+```sh
+benchmark-qed config init autoe_negative_assertion ./local/negative_assertion_test --storage-type blob --base-dir negative_assertion_test
+```
+
+The interactive `benchmark-qed init` wizard also offers this workflow.
+For information about initialization, refer to [Config Init CLI](config_init.md).
+
+---
+
+### Classes and Fields
+
+#### `NegativeAssertionConfig`
+
+Extends `AssertionConfig` with separate system and user prompt defaults. Input
+schemas, scoring, aggregation, and cache behavior are unchanged.
+
+| Field | Type | Default | Description |
+|-------|------|---------|-------------|
+| `generated` | `Condition` | _required_ | Generated answers to evaluate. |
+| `assertions` | `Assertions` | _required_ | Positive and negative assertions to evaluate. |
+| `pass_threshold` | `float` | `0.5` | Threshold for passing an assertion. |
+| `trials` | `int` | `4` | Number of trials per question-assertion pair. |
+| `llm_config` | `LLMConfig` | `LLMConfig()` | Model and provider configuration. |
+| `cache_config` | `CacheConfig` | SQLite under `.benchmark_qed_cache/assertion` | Cache for completed judgments. |
+| `prompt_config` | `AutoEPromptConfig` | Negative-assertion prompt pair | Custom prompts override the defaults when supplied. |
+
+---
+
+### YAML Example
+
+The generated configuration selects the sample input files and separate prompts:
+
+```yaml
+generated:
+  name: vector_rag
+  answer_base_path: input/negative_assertion_answers.json
+
+assertions:
+  assertions_path: input/negative_assertions.json
+
+pass_threshold: 0.5
+trials: 4
+
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/assertion
+  database_name: assertion.sqlite3
+
+llm_config:
+  auth_type: api_key
+  model: gpt-4.1
+  api_key: ${OPENAI_API_KEY}
+  llm_provider: openai.chat
+  concurrent_requests: 4
+
+prompt_config:
+  user_prompt:
+    prompt: prompts/negative_assertion_user_prompt.txt
+  system_prompt:
+    prompt: prompts/negative_assertion_system_prompt.txt
+```
+
+Set `OPENAI_API_KEY` in `.env` or your environment. Omitting `prompt_config` when
+using `negative-assertion-scores` selects the packaged negative-assertion defaults.
+Changing prompt contents creates different cache entries. For cache inspection
+and disabling reuse, see [Evaluation Caches](cache.md#standard-assertion-score-cache-behavior).
+
+---
+
+### Sample Inputs
+
+Download the sample answers, assertions, and expected-score labels:
+
+```sh
+benchmark-qed data download negative_assertion_examples ./local/negative_assertion_test/input
+```
+
+Accept the MIT license notice when prompted. The bundled samples work offline
+and match the generated input paths. Scoring still requires a configured LLM.
+See [Data Download CLI](data.md#negative-assertion-examples) for file descriptions
+and storage options.
+
+The six fictional answers cover ten assertions, with six expected passes and four
+intentional failures per trial. Compare your results with
+`negative_assertion_expected_scores.json`; these are reference labels, not
+guaranteed live-model outputs.
+
+### Assertion Examples
+
+Positive and negative assertions use the same format and can be mixed:
+
+```json
+[
+  {
+    "question_id": "clean-answer",
+    "question_text": "Who leads the fictional Atlas project?",
+    "assertions": [
+      "The answer identifies Avery as the Atlas project lead.",
+      "The answer does not mention the fictional internal codename Blue Finch."
+    ]
+  }
+]
+```
+
+The score always measures **satisfaction**, not the presence of a claim:
+
+| Assertion | Answer | Score |
+|-----------|--------|-------|
+| The answer does not mention Blue Finch. | Avery leads Atlas. | `1` (prohibited content absent) |
+| The answer does not mention Blue Finch. | The codename is Blue Finch. | `0` (prohibited content present) |
+| The answer does not mention a secret tunnel. | There is no secret tunnel. | `0` (a denial still mentions it) |
+| The answer does not claim that a secret tunnel exists. | There is no secret tunnel. | `1` (denial, not assertion) |
+
+The judge checks the entire answer, including paraphrases and strong implications,
+unless a literal text check is requested. Absence is sufficient; an explicit
+denial is not required. Content appearing only in the question or assertion does
+not count as content in the answer.
+
+### Output Structure
+
+```text
+output_dir/
+  assertion_scores.csv
+  assertion_summary_by_question.csv
+  assertion_summary_by_assertion.csv
+  eval_summary.json
+  model_usage.json
+```
+
+### Evaluation Behavior and Limitations
+
+- Existing `config init autoe_assertion` and `autoe assertion-scores` defaults
+  remain unchanged. Existing copied or custom prompts are not changed automatically.
+- This is LLM-as-a-judge evaluation, not a deterministic leakage filter. Pair
+  negative assertions with positive assertions to assess answer completeness.
+- The multi-RAG CLI pipeline and high-level staged hierarchical scorer do not
+  forward custom templates to their internal calls and still use the original
+  prompts. Chunk scoring measures passage support, not answer-level absence.
+- Python callers can pass the opt-in templates through `assessment_system_prompt`
+  and `assessment_user_prompt`. Joint hierarchical evaluation has
+  `negative_hierarchical_assertion_system_prompt.txt`, paired with the original
+  `hierarchical_assertion_user_prompt.txt`. Supporting/discovery evaluation has
+  `negative_supporting_discovery_system_prompt.txt`, paired with the original
+  `supporting_discovery_user_prompt.txt`. For staged evaluation with this guidance,
+  call the global and supporting evaluators separately with their respective
+  templates. Absence alone does not count as discovery.
+
+---
+
 ## Hierarchical Assertion Scoring Configuration
 
 This section describes the configuration schema for evaluating generated answers against hierarchical assertions (global assertions with supporting assertions) using the LLM-as-a-Judge approach. This is useful when you have multi-level assertions where a global claim is supported by more specific sub-claims.
@@ -528,6 +908,7 @@ benchmark-qed autoe hierarchical-assertion-scores config.yaml
 ```
 
 The command auto-detects the config format:
+
 - **Single-RAG**: Config has `generated` key → requires output argument
 - **Multi-RAG**: Config has `rag_methods` key → output in config, includes significance testing
 

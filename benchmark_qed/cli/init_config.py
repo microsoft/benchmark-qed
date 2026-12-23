@@ -36,7 +36,13 @@ from benchmark_qed.autoq.prompts.data_questions import (
 from benchmark_qed.autoq.prompts.data_questions import (
     local_questions as data_local_prompts,
 )
-from benchmark_qed.cli.scaffold import copy_prompts, ensure_input_folder, write_env_file
+from benchmark_qed.cli.scaffold import (
+    CHUNK_ASSERTION_PROMPT_FILES,
+    NEGATIVE_ASSERTION_PROMPT_FILES,
+    copy_prompts,
+    ensure_input_folder,
+    write_env_file,
+)
 
 app: typer.Typer = typer.Typer(pretty_exceptions_show_locals=False)
 
@@ -46,8 +52,11 @@ class ConfigType(StrEnum):
 
     autoq = "autoq"
     autoe_pairwise = "autoe_pairwise"
+    autoe_differential_pairwise = "autoe_differential_pairwise"
     autoe_reference = "autoe_reference"
     autoe_assertion = "autoe_assertion"
+    autoe_negative_assertion = "autoe_negative_assertion"
+    autoe_chunk_assertion = "autoe_chunk_assertion"
 
 
 CHAT_MODEL_DEFAULTS = """
@@ -272,6 +281,16 @@ assertions: # List of other conditions to compare against the base.
 pass_threshold: 0.5 # The threshold for passing the assertion. If the score is above this threshold, the assertion is considered passed.
 trials: 4 # Number of trials to repeat the scoring process for each question-assertion pair.
 
+## Cache Configuration
+# Reuses completed question/assertion/trial judgments across runs.
+# Set type: none and storage: null to force fresh LLM judgments.
+cache_config:
+  type: sqlite # Supported: sqlite, json, memory, none
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/assertion
+  database_name: assertion.sqlite3
+
 ## LLM Configuration
 llm_config: {CHAT_MODEL_DEFAULTS}
 
@@ -280,6 +299,48 @@ prompt_config:
     prompt: prompts/assertion_user_prompt.txt
   system_prompt:
     prompt: prompts/assertion_system_prompt.txt"""
+
+AUTOE_NEGATIVE_ASSERTION_CONTENT = (
+    AUTOE_ASSERTION_CONTENT
+    .replace("prompts/assertion_", "prompts/negative_assertion_")
+    .replace(
+        "input/vector_rag/activity_global.json", "input/negative_assertion_answers.json"
+    )
+    .replace("input/activity_global_assertions.json", "input/negative_assertions.json")
+)
+
+AUTOE_CHUNK_ASSERTION_CONTENT = f"""## Storage Configuration
+{{STORAGE}}
+## Input Configuration
+generated:
+  name: my_retriever  # A label for the retriever being evaluated (appears in the output).
+  # Provide your retrieved chunks as a JSON array of RetrievalResult records. Each record:
+  #   {{"question_id", "text", "context": [{{"chunk_id", "text", "rank"}}]}}
+  # "rank" is optional; when absent chunks are assumed pre-sorted by relevance.
+  # This matches the standard retrieval-results schema (e.g. data_local_retrieval_results.json).
+  retrieval_path: input/vector_rag_short_context/data_local_retrieval_results.json
+assertions:
+  assertions_path: input/data_local_assertions.json # Path to assertions file
+
+## Chunk Evaluation Configuration
+k_list: [5, 10, 20, 50]  # Report coverage metrics at these k values (plus 'all')
+pass_threshold: 0.5  # Score threshold: 0.5 = partial_support or full_support counts as pass
+# max_chunks_per_question: 20  # Optional: cap chunks evaluated per question (keeps highest-ranked). Reduces LLM calls during testing. Omit to evaluate all.
+cache_config:
+  type: sqlite  # Supported: sqlite, json, memory, none
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/chunk_assertions
+  database_name: chunk_assertions.sqlite3
+
+## LLM Configuration
+llm_config: {CHAT_MODEL_DEFAULTS}
+
+prompt_config:
+  user_prompt:
+    prompt: prompts/assertion/chunk_assertion_user_prompt.txt
+  system_prompt:
+    prompt: prompts/assertion/chunk_assertion_system_prompt.txt"""
 
 AUTOE_PAIRWISE_CONTENT = f"""## Storage Configuration
 {{STORAGE}}
@@ -302,6 +363,16 @@ question_sets: # List of question sets to use for scoring.
 #     description: "criteria description"
 trials: 4 # Number of trials to repeat the scoring process for each question. Should be an even number to allow for counterbalancing.
 
+## Cache Configuration
+# Reuses completed question/criterion/trial judgements across runs.
+# Set type: none and storage: null to force fresh LLM judgements.
+cache_config:
+  type: sqlite # Supported: sqlite, json, memory, none
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/pairwise
+  database_name: pairwise.sqlite3
+
 ## LLM Configuration
 llm_config: {CHAT_MODEL_DEFAULTS}
 
@@ -310,6 +381,55 @@ prompt_config:
     prompt: prompts/pairwise_user_prompt.txt
   system_prompt:
     prompt: prompts/pairwise_system_prompt.txt"""
+
+
+AUTOE_DIFFERENTIAL_PAIRWISE_CONTENT = f"""## Storage Configuration
+{{STORAGE}}
+## Input Configuration
+base:
+  name: vector_rag
+  answer_base_path: input/vector_rag  # The path to the base answers that you want to compare other RAG answers to. Modify this based on your dataset.
+others: # List of other conditions to compare against the base.
+  - name: lazygraphrag
+    answer_base_path: input/lazygraphrag
+  - name: graphrag_global
+    answer_base_path: input/graphrag_global
+question_sets: # List of question sets to use for scoring.
+  - activity_global
+  - activity_local
+
+## Scoring Configuration
+# The differential method first extracts the common and unique content of each answer,
+# then judges only the unique content on the configured criteria. Defaults are used if
+# omitted; you can also provide your own criteria:
+# criteria:
+#   - name: "criteria name"
+#     description: "criteria description"
+trials: 4 # Number of trials to repeat the scoring process for each question. Should be an even number to allow for counterbalancing.
+
+## Cache Configuration
+# Caches extraction and verdict stages independently for interruption recovery.
+# Set type: none and storage: null to force fresh LLM calls.
+cache_config:
+  type: sqlite # Supported: sqlite, json, memory, none
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/differential_pairwise
+  database_name: differential_pairwise.sqlite3
+
+## LLM Configuration
+llm_config: {CHAT_MODEL_DEFAULTS}
+
+# Prompts for the two-step extract-and-judge method. The defaults are used if omitted.
+prompt_config:
+  extract_system_prompt:
+    prompt: prompts/pairwise_extract_system_prompt.txt
+  extract_user_prompt:
+    prompt: prompts/pairwise_extract_user_prompt.txt
+  judge_system_prompt:
+    prompt: prompts/pairwise_unique_judge_system_prompt.txt
+  judge_user_prompt:
+    prompt: prompts/pairwise_unique_judge_user_prompt.txt"""
 
 
 AUTOE_REFERENCE_CONTENT = f"""## Storage Configuration
@@ -330,6 +450,16 @@ score_max: 10
 #   - name: "criteria name"
 #     description: "criteria description"
 trials: 4 # Number of trials to repeat the scoring process for each question. Should be an even number to allow for counterbalancing.
+
+## Cache Configuration
+# Reuses completed question/criterion/trial judgments across runs.
+# Set type: none and storage: null to force fresh LLM judgments.
+cache_config:
+  type: sqlite # Supported: sqlite, json, memory, none
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/reference
+  database_name: reference.sqlite3
 
 ## LLM Configuration
 llm_config: {CHAT_MODEL_DEFAULTS}
@@ -396,10 +526,16 @@ def _get_content(config_type: ConfigType) -> str:
             return AUTOQ_CONTENT
         case ConfigType.autoe_pairwise:
             return AUTOE_PAIRWISE_CONTENT
+        case ConfigType.autoe_differential_pairwise:
+            return AUTOE_DIFFERENTIAL_PAIRWISE_CONTENT
         case ConfigType.autoe_reference:
             return AUTOE_REFERENCE_CONTENT
         case ConfigType.autoe_assertion:
             return AUTOE_ASSERTION_CONTENT
+        case ConfigType.autoe_negative_assertion:
+            return AUTOE_NEGATIVE_ASSERTION_CONTENT
+        case ConfigType.autoe_chunk_assertion:
+            return AUTOE_CHUNK_ASSERTION_CONTENT
 
 
 def _render_content(
@@ -488,11 +624,18 @@ def __copy_prompts(prompts_path: Path, output_path: Path) -> None:
     copy_prompts(prompts_path, output_path)
 
 
-def __get_prompt_files(prompts_path: Path) -> dict[str, str]:
-    """Get prompt file contents as a dict of {filename: content}."""
+def __get_prompt_files(
+    prompts_path: Path, filenames: set[str] | None = None
+) -> dict[str, str]:
+    """Get prompt file contents as a dict of {filename: content}.
+
+    When ``filenames`` is provided, only those files are returned.
+    """
     result = {}
     for prompt_file in prompts_path.iterdir():
         if prompt_file.is_file() and prompt_file.suffix == ".txt":
+            if filenames is not None and prompt_file.name not in filenames:
+                continue
             result[prompt_file.name] = prompt_file.read_text(encoding="utf-8")
     return result
 
@@ -556,7 +699,7 @@ def init(
     config_type: Annotated[
         ConfigType,
         typer.Argument(
-            help="The type of configuration to generate. Options are: autoq, autoe_pairwise, autoe_reference."
+            help="The workflow configuration to generate, including autoe_assertion and autoe_negative_assertion."
         ),
     ],
     root: Annotated[
@@ -644,6 +787,10 @@ def init(
             prompt_mapping["prompts"] = __get_prompt_files(
                 Path(pairwise_prompts.__file__).parent
             )
+        case ConfigType.autoe_differential_pairwise:
+            prompt_mapping["prompts"] = __get_prompt_files(
+                Path(pairwise_prompts.__file__).parent
+            )
         case ConfigType.autoe_reference:
             prompt_mapping["prompts"] = __get_prompt_files(
                 Path(reference_prompts.__file__).parent
@@ -651,6 +798,16 @@ def init(
         case ConfigType.autoe_assertion:
             prompt_mapping["prompts"] = __get_prompt_files(
                 Path(assertion_prompts.__file__).parent
+            )
+        case ConfigType.autoe_negative_assertion:
+            prompt_mapping["prompts"] = __get_prompt_files(
+                Path(assertion_prompts.__file__).parent,
+                NEGATIVE_ASSERTION_PROMPT_FILES,
+            )
+        case ConfigType.autoe_chunk_assertion:
+            prompt_mapping["prompts/assertion"] = __get_prompt_files(
+                Path(assertion_prompts.__file__).parent,
+                CHUNK_ASSERTION_PROMPT_FILES,
             )
 
     # Write to blob storage or local filesystem

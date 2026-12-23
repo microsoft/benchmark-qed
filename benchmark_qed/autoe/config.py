@@ -2,8 +2,9 @@
 """Scoring configuration models."""
 
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
+from graphrag_cache import CacheConfig, CacheType
 from graphrag_storage.storage_config import StorageConfig
 from pydantic import BaseModel, Field, model_validator
 
@@ -11,6 +12,7 @@ from benchmark_qed.autoe.assertion.hierarchical import HierarchicalMode
 from benchmark_qed.autoe.prompts import assertion as assertion_prompts
 from benchmark_qed.autoe.prompts import pairwise as pairwise_prompts
 from benchmark_qed.autoe.prompts import reference as reference_prompts
+from benchmark_qed.cache import create_default_cache_config
 from benchmark_qed.config.llm_config import LLMConfig
 from benchmark_qed.config.model.score import (
     Assertions,
@@ -124,6 +126,14 @@ class PairwiseConfig(BaseAutoEConfig):
         description="List of criteria to use for scoring.",
     )
 
+    cache_config: CacheConfig = Field(
+        default_factory=lambda: create_default_cache_config(
+            ".benchmark_qed_cache/pairwise",
+            database_name="pairwise.sqlite3",
+        ),
+        description="GraphRAG cache configuration for pairwise judgements.",
+    )
+
     prompt_config: AutoEPromptConfig = Field(
         default=AutoEPromptConfig(
             user_prompt=PromptConfig(
@@ -137,6 +147,107 @@ class PairwiseConfig(BaseAutoEConfig):
         ),
         description="Configuration for prompts used in pairwise scoring.",
     )
+
+
+class DifferentialPairwisePromptConfig(BaseModel):
+    """Prompt configuration for differential (extract-and-judge) pairwise scoring."""
+
+    extract_user_prompt: PromptConfig = Field(
+        default=PromptConfig(
+            prompt=Path(pairwise_prompts.__file__).parent
+            / "pairwise_extract_user_prompt.txt",
+        ),
+        description="User prompt for the common/unique extraction step.",
+    )
+    extract_system_prompt: PromptConfig = Field(
+        default=PromptConfig(
+            prompt=Path(pairwise_prompts.__file__).parent
+            / "pairwise_extract_system_prompt.txt",
+        ),
+        description="System prompt for the common/unique extraction step.",
+    )
+    judge_user_prompt: PromptConfig = Field(
+        default=PromptConfig(
+            prompt=Path(pairwise_prompts.__file__).parent
+            / "pairwise_unique_judge_user_prompt.txt",
+        ),
+        description="User prompt for judging the unique content.",
+    )
+    judge_system_prompt: PromptConfig = Field(
+        default=PromptConfig(
+            prompt=Path(pairwise_prompts.__file__).parent
+            / "pairwise_unique_judge_system_prompt.txt",
+        ),
+        description="System prompt for judging the unique content.",
+    )
+
+
+class DifferentialPairwiseConfig(BaseModel):
+    """Configuration for differential (extract-and-judge) pairwise scoring.
+
+    Reduces length/formatting bias by extracting the common and unique content of
+    each answer and judging only the unique content on the configured criteria
+    (the standard defaults or any user-defined criteria).
+    This extends the standard pairwise flow; it does not replace it.
+    """
+
+    llm_config: LLMConfig = Field(
+        default_factory=LLMConfig,
+        description="Configuration for the LLM to use for scoring.",
+    )
+
+    criteria: list[Criteria] = Field(
+        default_factory=pairwise_scores_criteria,
+        description="List of criteria to judge on the extracted unique content.",
+    )
+
+    trials: int = Field(
+        default=4,
+        description="Number of trials to run for each condition.",
+    )
+
+    cache_config: CacheConfig = Field(
+        default_factory=lambda: create_default_cache_config(
+            ".benchmark_qed_cache/differential_pairwise",
+            database_name="differential_pairwise.sqlite3",
+        ),
+        description="GraphRAG cache configuration for extraction and verdict stages.",
+    )
+
+    input_storage: StorageConfig | None = Field(
+        default=None,
+        description="Optional storage configuration for reading input from Azure Blob Storage. When omitted, reads from local filesystem paths.",
+    )
+
+    output_storage: StorageConfig | None = Field(
+        default=None,
+        description="Optional storage configuration for writing output to Azure Blob Storage. When omitted, writes to the local filesystem path specified in the CLI.",
+    )
+
+    base: Condition | None = Field(default=None, description="Base Conditions.")
+
+    others: list[Condition] = Field(
+        default_factory=list,
+        description="Other Conditions to compare against the base.",
+    )
+
+    question_sets: list[str] = Field(
+        default_factory=list,
+        description="List of question sets to use for scoring.",
+    )
+
+    prompt_config: DifferentialPairwisePromptConfig = Field(
+        default_factory=DifferentialPairwisePromptConfig,
+        description="Configuration for prompts used in differential pairwise scoring.",
+    )
+
+    @model_validator(mode="after")
+    def check_trials_even(self) -> Self:
+        """Check if the number of trials is even for order counterbalancing."""
+        if self.trials % 2 != 0:
+            msg = "The number of trials must be even to allow for counterbalancing of conditions."
+            raise ValueError(msg)
+        return self
 
 
 class ReferenceConfig(BaseAutoEConfig):
@@ -155,6 +266,14 @@ class ReferenceConfig(BaseAutoEConfig):
     )
     score_min: int = Field(1, description="Minimum score for the criteria.")
     score_max: int = Field(10, description="Maximum score for the criteria.")
+
+    cache_config: CacheConfig = Field(
+        default_factory=lambda: create_default_cache_config(
+            ".benchmark_qed_cache/reference",
+            database_name="reference.sqlite3",
+        ),
+        description="GraphRAG cache configuration for reference judgments.",
+    )
 
     prompt_config: AutoEPromptConfig = Field(
         default=AutoEPromptConfig(
@@ -188,6 +307,14 @@ class AssertionConfig(BaseAutoEConfig):
         description="Threshold for passing the assertion score.",
     )
 
+    cache_config: CacheConfig = Field(
+        default_factory=lambda: create_default_cache_config(
+            ".benchmark_qed_cache/assertion",
+            database_name="assertion.sqlite3",
+        ),
+        description="GraphRAG cache configuration for answer-level assertion judgments.",
+    )
+
     prompt_config: AutoEPromptConfig = Field(
         default=AutoEPromptConfig(
             user_prompt=PromptConfig(
@@ -206,6 +333,24 @@ class AssertionConfig(BaseAutoEConfig):
     def check_trials_even(self) -> Self:
         """Even number of trials check does not apply for assertion scoring."""
         return self
+
+
+class NegativeAssertionConfig(AssertionConfig):
+    """Answer-level assertion scoring with opt-in negative assertion guidance."""
+
+    prompt_config: AutoEPromptConfig = Field(
+        default=AutoEPromptConfig(
+            user_prompt=PromptConfig(
+                prompt=Path(assertion_prompts.__file__).parent
+                / "negative_assertion_user_prompt.txt",
+            ),
+            system_prompt=PromptConfig(
+                prompt=Path(assertion_prompts.__file__).parent
+                / "negative_assertion_system_prompt.txt",
+            ),
+        ),
+        description="Prompts supporting both positive and negative assertions.",
+    )
 
 
 class HierarchicalAssertionConfig(BaseAutoEConfig):
@@ -720,10 +865,19 @@ class RetrievalReferenceConfig(BaseModel):
         description="Column name mappings for text unit data.",
     )
 
-    cache_dir: Path | None = Field(
-        default=None,
-        description="Directory for caching relevance assessments.",
+    cache_config: CacheConfig = Field(
+        default_factory=lambda: CacheConfig(type=CacheType.Noop),
+        description="GraphRAG cache configuration for relevance assessments.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_legacy_cache_dir(cls, data: Any) -> Any:
+        """Reject the removed cache_dir setting with actionable guidance."""
+        if isinstance(data, dict) and "cache_dir" in data:
+            msg = "cache_dir was replaced by cache_config"
+            raise ValueError(msg)
+        return data
 
     input_storage: StorageConfig | None = Field(
         default=None,
@@ -803,10 +957,19 @@ class RetrievalScoresConfig(BaseModel):
         description="Minimum relevance score to consider relevant (0-3 scale).",
     )
 
-    cache_dir: Path | None = Field(
-        default=None,
-        description="Directory for caching relevance assessments (shared across RAG methods).",
+    cache_config: CacheConfig = Field(
+        default_factory=lambda: CacheConfig(type=CacheType.Noop),
+        description="GraphRAG cache configuration shared across RAG methods.",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_legacy_cache_dir(cls, data: Any) -> Any:
+        """Reject the removed cache_dir setting with actionable guidance."""
+        if isinstance(data, dict) and "cache_dir" in data:
+            msg = "cache_dir was replaced by cache_config"
+            raise ValueError(msg)
+        return data
 
     context_id_key: str = Field(
         default="chunk_id",

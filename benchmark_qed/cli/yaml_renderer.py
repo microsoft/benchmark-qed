@@ -310,6 +310,16 @@ question_sets:
 {criteria_lines}
 trials: {trials}
 
+## Cache Configuration
+# Reuses completed question/criterion/trial judgements across runs.
+# Set type: none and storage: null to force fresh LLM judgements.
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/pairwise
+  database_name: pairwise.sqlite3
+
 ## LLM Configuration
 llm_config:
 {llm_section}
@@ -362,6 +372,16 @@ score_min: {score_min}
 score_max: {score_max}
 trials: {trials}
 
+## Cache Configuration
+# Reuses completed question/criterion/trial judgments across runs.
+# Set type: none and storage: null to force fresh LLM judgments.
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/reference
+  database_name: reference.sqlite3
+
 ## LLM Configuration
 llm_config:
 {llm_section}
@@ -379,7 +399,9 @@ prompt_config:
 # ---------------------------------------------------------------------------
 
 
-def render_autoe_assertion_yaml(config: dict[str, Any]) -> str:
+def render_autoe_assertion_yaml(
+    config: dict[str, Any], *, negative_assertions: bool = False
+) -> str:
     """Render an assertion evaluation ``settings.yaml`` from wizard configuration.
 
     Parameters
@@ -394,6 +416,7 @@ def render_autoe_assertion_yaml(config: dict[str, Any]) -> str:
     trials = config["trials"]
 
     llm_section = _render_llm_section(config["chat_provider"])
+    prompt_prefix = "negative_assertion" if negative_assertions else "assertion"
 
     return f"""\
 ## Input Configuration
@@ -406,15 +429,88 @@ assertions:
 pass_threshold: {pass_threshold}
 trials: {trials}
 
+## Cache Configuration
+# Reuses completed question/assertion/trial judgments across runs.
+# Set type: none and storage: null to force fresh LLM judgments.
+cache_config:
+  type: sqlite
+  storage:
+    type: file
+    base_dir: .benchmark_qed_cache/assertion
+  database_name: assertion.sqlite3
+
 ## LLM Configuration
 llm_config:
 {llm_section}
 
 prompt_config:
   user_prompt:
-    prompt: prompts/assertion_user_prompt.txt
+    prompt: prompts/{prompt_prefix}_user_prompt.txt
   system_prompt:
-    prompt: prompts/assertion_system_prompt.txt
+    prompt: prompts/{prompt_prefix}_system_prompt.txt
+"""
+
+
+def render_autoe_negative_assertion_yaml(config: dict[str, Any]) -> str:
+    """Render assertion settings with separate negative assertion prompts."""
+    return render_autoe_assertion_yaml(config, negative_assertions=True)
+
+
+def render_autoe_chunk_assertion_yaml(config: dict[str, Any]) -> str:
+    """Render a chunk-level assertion evaluation ``settings.yaml``.
+
+    Parameters
+    ----------
+    config:
+        Dict with keys ``chat_provider``, ``generated``, ``assertions``,
+        ``k_list``, ``pass_threshold``, ``cache_config``.
+    """
+    gen = config["generated"]
+    assertions = config["assertions"]
+    k_list = config.get("k_list", [5, 10, 20, 50])
+    pass_threshold = config.get("pass_threshold", 0.5)
+    cache_config = config.get(
+        "cache_config",
+        {
+            "type": "sqlite",
+            "storage": {
+                "type": "file",
+                "base_dir": ".benchmark_qed_cache/chunk_assertions",
+            },
+            "database_name": "chunk_assertions.sqlite3",
+        },
+    )
+    cache_section = yaml.safe_dump(
+        {"cache_config": cache_config},
+        sort_keys=False,
+    ).rstrip()
+
+    llm_section = _render_llm_section(config["chat_provider"])
+
+    k_list_str = ", ".join(str(k) for k in k_list)
+
+    return f"""\
+## Input Configuration
+generated:
+  name: {gen["name"]}
+  retrieval_path: {gen.get("retrieval_path", "input/vector_rag_short_context/data_local_retrieval_results.json")}  # RetrievalResult JSON array
+assertions:
+  assertions_path: {assertions["assertions_path"]}
+
+## Chunk Evaluation Configuration
+k_list: [{k_list_str}]  # Report coverage metrics at these k values
+pass_threshold: {pass_threshold}  # Score threshold: 0.5 = partial_support or full_support counts as pass
+{cache_section}
+
+## LLM Configuration
+llm_config:
+{llm_section}
+
+prompt_config:
+  user_prompt:
+    prompt: prompts/assertion/chunk_assertion_user_prompt.txt
+  system_prompt:
+    prompt: prompts/assertion/chunk_assertion_system_prompt.txt
 """
 
 
@@ -441,6 +537,7 @@ _REQUIRED_KEYS: dict[str, list[str]] = {
         "others",
         "question_sets",
         "trials",
+        "cache_config",
         "llm_config",
         "prompt_config",
     ],
@@ -450,6 +547,7 @@ _REQUIRED_KEYS: dict[str, list[str]] = {
         "score_min",
         "score_max",
         "trials",
+        "cache_config",
         "llm_config",
         "prompt_config",
     ],
@@ -458,6 +556,25 @@ _REQUIRED_KEYS: dict[str, list[str]] = {
         "assertions",
         "pass_threshold",
         "trials",
+        "cache_config",
+        "llm_config",
+        "prompt_config",
+    ],
+    "autoe_negative_assertion": [
+        "generated",
+        "assertions",
+        "pass_threshold",
+        "trials",
+        "cache_config",
+        "llm_config",
+        "prompt_config",
+    ],
+    "autoe_chunk_assertion": [
+        "generated",
+        "assertions",
+        "k_list",
+        "pass_threshold",
+        "cache_config",
         "llm_config",
         "prompt_config",
     ],
@@ -507,16 +624,19 @@ def validate_config(yaml_content: str, config_type: str) -> None:
             _check_type(data, "others", list)
             _check_type(data, "question_sets", list)
             _check_type(data, "trials", int)
+            _check_type(data, "cache_config", dict)
             _check_type(data, "llm_config", dict)
         elif config_type == "autoe_reference":
             _check_type(data, "reference", dict)
             _check_type(data, "generated", list)
             _check_type(data, "trials", int)
+            _check_type(data, "cache_config", dict)
             _check_type(data, "llm_config", dict)
-        elif config_type == "autoe_assertion":
+        elif config_type in {"autoe_assertion", "autoe_negative_assertion"}:
             _check_type(data, "generated", dict)
             _check_type(data, "assertions", dict)
             _check_type(data, "trials", int)
+            _check_type(data, "cache_config", dict)
             _check_type(data, "llm_config", dict)
     except typer.BadParameter:
         raise
