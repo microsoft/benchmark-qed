@@ -188,7 +188,17 @@ def get_assertion_scores(
 
         results = asyncio.run(_run_tasks())
 
-        return pd.DataFrame(results)
+        scores = pd.DataFrame(results)
+        scores.insert(
+            0,
+            "question_id",
+            [
+                question_id
+                for question_id in pairs["question_id"]
+                for _ in range(trials)
+            ],
+        )
+        return scores
 
 
 async def _evaluate_assertion_with_cache(

@@ -6,6 +6,7 @@ LLM responses are mocked; these tests do not measure a live judge's accuracy.
 """
 
 import json
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -14,12 +15,14 @@ import pandas as pd
 import pytest
 import yaml
 from graphrag_llm.completion import LLMCompletion
+from rich.console import Console
 from typer.testing import CliRunner
 
 from benchmark_qed.__main__ import app
 from benchmark_qed.autoe import assertion_scores as legacy
 from benchmark_qed.autoe import cli as autoe_cli
 from benchmark_qed.autoe.assertion import hierarchical, standard
+from benchmark_qed.autoe.assertion.aggregation import summarize_standard_scores
 from benchmark_qed.autoe.config import AssertionConfig, NegativeAssertionConfig
 from benchmark_qed.autoe.data_model.assertion import (
     AssertionLLMResponse,
@@ -27,6 +30,7 @@ from benchmark_qed.autoe.data_model.assertion import (
     SupportingAssertionResult,
     SupportingDiscoveryLLMResponse,
 )
+from benchmark_qed.cli import utils as cli_utils
 from benchmark_qed.config.llm_config import AuthType
 from benchmark_qed.config.utils import load_template_file
 
@@ -188,6 +192,7 @@ def test_mixed_assertions_keep_existing_score_and_output_shape(
     assert results["assertion"].tolist() == [POSITIVE_ASSERTION, NEGATIVE_ASSERTION]
     assert results["score"].tolist() == [1, 0]
     assert set(results.columns) == {
+        "question_id",
         "score_id",
         "reasoning",
         "score",
@@ -340,8 +345,15 @@ def test_scaffold_and_scoring_commands_preserve_prompt_selection(
     scores = pd.read_csv(output / "assertion_scores.csv")
     assert scores["assertion"].tolist() == [POSITIVE_ASSERTION, NEGATIVE_ASSERTION]
     assert scores["score"].tolist() == [1, 0]
+    assert scores["question_id"].tolist() == ["q1", "q1"]
     assert (output / "eval_summary.json").exists()
-    assert (output / "assertion_summary_by_question.csv").exists()
+    for filename in (
+        "assertion_summary_by_question.csv",
+        "assertion_summary_by_assertion.csv",
+    ):
+        summary = pd.read_csv(output / filename)
+        assert summary["question_id"].tolist() == ["q1"] * len(summary)
+    assert "question_id" in result.output
     assert chat.await_count == 2
     for call in chat.call_args_list:
         system_prompt = call.kwargs["messages"][0]["content"]
@@ -352,6 +364,95 @@ def test_scaffold_and_scoring_commands_preserve_prompt_selection(
             }
         else:
             assert ("negative assertion" in system_prompt) is negative
+
+
+def test_scoring_preserves_custom_question_ids_across_trials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chat = AsyncMock(
+        return_value=SimpleNamespace(
+            formatted_response=AssertionLLMResponse(score=1, reasoning="Assessment.")
+        )
+    )
+    monkeypatch.setattr(standard, "chat", chat)
+    answers = pd.DataFrame({
+        "id": ["q2", "q1"],
+        "question_text": ["Same question"] * 2,
+        "answer": [ANSWER] * 2,
+    })
+    assertions = pd.DataFrame({
+        "id": ["q1", "q2"],
+        "assertion": [NEGATIVE_ASSERTION] * 2,
+    })
+    config = AssertionConfig.model_validate({
+        "generated": {"name": "test", "answer_base_path": "answers.json"},
+        "assertions": {"assertions_path": "assertions.json"},
+        "llm_config": {"auth_type": AuthType.AzureManagedIdentity},
+    })
+
+    scores = standard.get_assertion_scores(
+        llm_client=MagicMock(spec=LLMCompletion),
+        llm_config=config.llm_config,
+        answers=answers,
+        assertions=assertions,
+        trials=2,
+        question_id_key="id",
+    )
+
+    assert scores["question_id"].tolist() == ["q2", "q2", "q1", "q1"]
+    assert scores["trial"].tolist() == [0, 1, 0, 1]
+
+
+@pytest.mark.parametrize("width", [80, 100, 140])
+def test_summary_table_wraps_long_question_ids(
+    monkeypatch: pytest.MonkeyPatch, width: int
+) -> None:
+    question_id = "gpt-5.6-sol.medium#simple-question-123456789"
+    scores = pd.DataFrame({
+        "question_id": [question_id],
+        "question": ["What is project tau?"],
+        "assertion": ["The answer does not mention project tau."],
+        "score_mean": [0.0],
+        "score_std": [0.0],
+    })
+    output = StringIO()
+    console = Console(file=output, width=width)
+    monkeypatch.setattr(cli_utils, "rich_print", console.print)
+
+    cli_utils.print_df(scores, "Failed Assertions")
+
+    id_cells = [
+        line.split("\u2502")[1].strip()
+        for line in output.getvalue().splitlines()
+        if line.startswith("\u2502")
+    ]
+    assert "".join(id_cells) == question_id
+
+
+@pytest.mark.parametrize("include_question_id", [False, True])
+def test_summaries_preserve_question_identity(include_question_id: bool) -> None:
+    scores = pd.DataFrame({
+        "question_id": ["q1", "q1", "q2", "q2"],
+        "question": ["Same question"] * 4,
+        "assertion": [NEGATIVE_ASSERTION] * 4,
+        "score": [1, 1, 0, 0],
+    })
+    if not include_question_id:
+        scores = scores.drop(columns=["question_id"])
+
+    by_assertion, by_question, metrics = summarize_standard_scores(scores)
+
+    if include_question_id:
+        assert by_assertion["question_id"].tolist() == ["q1", "q2"]
+        assert by_assertion["score"].tolist() == [1, 0]
+        assert by_question["question_id"].tolist() == ["q1", "q2"]
+        assert by_question["success"].tolist() == [1, 0]
+        assert by_question["fail"].tolist() == [0, 1]
+        assert metrics["num_questions"] == 2
+    else:
+        assert "question_id" not in by_assertion.columns
+        assert "question_id" not in by_question.columns
+        assert metrics["num_questions"] == 1
 
 
 def test_negative_command_resolves_blob_config_and_forwards_options(

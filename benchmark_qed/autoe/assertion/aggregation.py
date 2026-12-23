@@ -338,7 +338,8 @@ def summarize_standard_scores(
 
     Args:
         assertion_scores: Raw assertion scores DataFrame with columns
-            question, assertion, score (one row per trial).
+            question, assertion, score (one row per trial), and optionally
+            question_id, which is preserved in both summary tables.
         pass_threshold: Threshold for determining if an assertion
             passed (default 0.5).
 
@@ -353,9 +354,14 @@ def summarize_standard_scores(
                 failed_assertions, overall_accuracy, num_questions,
                 avg_question_pass_rate.
     """
+    question_columns = (
+        ["question_id", "question"]
+        if "question_id" in assertion_scores.columns
+        else ["question"]
+    )
     summary_by_assertion = (
         assertion_scores
-        .groupby(["question", "assertion"])
+        .groupby([*question_columns, "assertion"])
         .agg(
             score=(
                 "score",
@@ -368,7 +374,7 @@ def summarize_standard_scores(
 
     summary_by_question = (
         summary_by_assertion
-        .groupby(["question"])
+        .groupby(question_columns)
         .agg(
             success=("score", lambda x: int(np.count_nonzero(np.asarray(x) == 1))),
             fail=("score", lambda x: int(np.count_nonzero(np.asarray(x) == 0))),
