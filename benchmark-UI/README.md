@@ -16,7 +16,7 @@ launches them together.
 
 ## 1. Prerequisites
 
-- **Node.js 20+** (matches `node-pty`'s prebuilds). On Windows you also need
+- **Node.js 20.19+ on Node 20, or 22.12+** (required by Vite). On Windows you also need
   the Visual Studio Build Tools (C++ workload) the first time `node-pty` builds
   — `npm install -g windows-build-tools` works on older systems, on newer ones
   install "Desktop development with C++" via the VS Installer.
@@ -76,10 +76,10 @@ shell.
 
 ```bash
 cd benchmark-UI
-npm install
+npm ci
 
 cd ../copilot-bridge
-npm install
+npm ci
 ```
 
 (The init-runner has no extra deps beyond `benchmark-UI/node_modules`.)
